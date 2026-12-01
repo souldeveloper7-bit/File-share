@@ -1,3 +1,4 @@
+import {readFactor,factorVersion} from '../lib/admin-totp.js';
 import {keyConfigured,validFileKey,wrapFileKey,unwrapFileKey,accessGrant,validGrant} from '../lib/key-vault.js';
 import {uploadLimit,validUploadSize,ADMIN_LIMIT} from '../lib/admin-session.js';
 import {MongoClient} from 'mongodb';
@@ -9,11 +10,12 @@ import {validCode,expiry,safeName} from '../lib/validation.js';
 const PART=2500000;
 let conn;
 async function db(){conn ||= new MongoClient(process.env.MONGODB_URI,{serverSelectionTimeoutMS:8000}).connect().catch(e=>{conn=null;throw e});return (await conn).db('flashdrop')}
+async function roleLimit(req,d){if(!String(req.headers?.cookie||'').includes('fd_admin_v2='))return 100000000;try{return uploadLimit(req,process.env.ADMIN_PASSWORD,factorVersion(await readFactor(d||await db())))}catch{return 100000000}}
 const digest=s=>createHash('sha256').update(s).digest('hex');
 const hash=(p,s)=>scryptSync(p,s,32).toString('hex');
 const authorized=(t,p)=>!t.passwordHash||timingSafeEqual(Buffer.from(t.passwordHash,'hex'),Buffer.from(hash(p,t.salt),'hex'));
 export default async function handler(req,res){
-res.setHeader('Cache-Control','no-store');if(req.method==='GET'){const maxBytes=uploadLimit(req);return res.json({maxBytes,admin:maxBytes===ADMIN_LIMIT,shortCodeEnabled:keyConfigured()})}if(req.method!=='POST')return res.status(405).json({error:'Method not allowed'});if(req.headers['sec-fetch-site']==='cross-site')return res.status(403).json({error:'Forbidden'});
+res.setHeader('Cache-Control','no-store');if(req.method==='GET'){const maxBytes=await roleLimit(req);return res.json({maxBytes,admin:maxBytes===ADMIN_LIMIT,shortCodeEnabled:keyConfigured()})}if(req.method!=='POST')return res.status(405).json({error:'Method not allowed'});if(req.headers['sec-fetch-site']==='cross-site')return res.status(403).json({error:'Forbidden'});
 try{
 const b=req.body||{},p=b.password??'',action=b.action;
 if(typeof p!=='string'||p.length>128)return res.status(400).json({error:'Invalid password'});
