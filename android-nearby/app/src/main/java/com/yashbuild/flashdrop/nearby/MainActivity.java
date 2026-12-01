@@ -34,7 +34,7 @@ public final class MainActivity extends Activity {
     private LinearLayout root,devices,selection; private TextView status,summary,metrics;
     private ProgressBar progress; private Button send,receive,stop,choose,folder,clear;
     private ConnectionsClient client; private String peer,mode="",pendingPeer,permissionMode;
-    private int cursor=0,epoch=0; private long started,completedBytes,allBytes; private boolean active,preparing;
+    private int cursor=0; private volatile int epoch=0; private long started,completedBytes,allBytes; private boolean active,preparing;
     private Payload outgoing,incoming; private ParcelFileDescriptor fd; private long expectedId,expectedSize,receivedSuccessId=Long.MIN_VALUE;
     private String expectedName; private boolean waitingSave,approved,saving; private AlertDialog dialog;
     private volatile boolean destroyed;
@@ -112,7 +112,7 @@ public final class MainActivity extends Activity {
         }catch(Exception ex){if(tmp!=null)tmp.delete();runOnUiThread(()->{if(destroyed||epoch!=generation)return;preparing=false;controls();note("Could not select files: "+ex.getMessage());});}});
     }
     private void clearItems(){for(Item x:items)if(x.temp!=null)x.temp.delete();items.clear();}
-    private List<String> permissions(){ArrayList<String> p=new ArrayList<>();if(Build.VERSION.SDK_INT<=31)p.add(Manifest.permission.ACCESS_FINE_LOCATION);if(Build.VERSION.SDK_INT>=31){p.add(Manifest.permission.BLUETOOTH_SCAN);p.add(Manifest.permission.BLUETOOTH_ADVERTISE);p.add(Manifest.permission.BLUETOOTH_CONNECT);}if(Build.VERSION.SDK_INT>=33)p.add(Manifest.permission.NEARBY_WIFI_DEVICES);if(Build.VERSION.SDK_INT<=32)p.add(Manifest.permission.READ_EXTERNAL_STORAGE);return p;}
+    private List<String> permissions(){ArrayList<String> p=new ArrayList<>();if(Build.VERSION.SDK_INT<=31){p.add(Manifest.permission.ACCESS_COARSE_LOCATION);p.add(Manifest.permission.ACCESS_FINE_LOCATION);}if(Build.VERSION.SDK_INT>=31){p.add(Manifest.permission.BLUETOOTH_SCAN);p.add(Manifest.permission.BLUETOOTH_ADVERTISE);p.add(Manifest.permission.BLUETOOTH_CONNECT);}if(Build.VERSION.SDK_INT>=33)p.add(Manifest.permission.NEARBY_WIFI_DEVICES);if(Build.VERSION.SDK_INT<=32)p.add(Manifest.permission.READ_EXTERNAL_STORAGE);return p;}
     private void begin(String type){if(active||preparing)return;if(type.equals("send")&&items.isEmpty())return;
         int available=GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this);if(available!=ConnectionResult.SUCCESS){note("Compatible Google Play services required. Update it before using Nearby.");return;}
         ArrayList<String> missing=new ArrayList<>();for(String p:permissions())if(checkSelfPermission(p)!=PackageManager.PERMISSION_GRANTED)missing.add(p);if(!missing.isEmpty()){permissionMode=type;requestPermissions(missing.toArray(new String[0]),PERMISSION);return;}
