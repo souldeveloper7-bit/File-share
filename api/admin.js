@@ -32,7 +32,7 @@ if(b.provider==='drive')match.version=4;
 if(b.provider==='blob')match.version={$ne:4};
 if(typeof b.search==='string'&&b.search.trim()){
  const term=b.search.trim().slice(0,100);
- match.$or=[{_id:term},{name:{$regex:term.replace(/[.*+?^${}()|[\]\\]/g,'\\if(b.filter==='active')'),$options:'i'}}];
+ match.$or=[{_id:term},{$expr:{$gte:[{$indexOfCP:[{$toLower:{$ifNull:['$name','']}},term.toLowerCase()]},0]}}];
 }
 if(b.filter==='active'){match.ready=true;match.expiresAt={$gt:now}}
 if(b.filter==='expired')match.expiresAt={$lte:now};
