@@ -1,3 +1,4 @@
+import {issueAdminSession,isAdmin,setAdminCookie} from '../lib/admin-session.js';
 import {createDrive,driveConfigured} from '../lib/drive.js';
 const drive=createDrive();
 import {MongoClient} from 'mongodb';
@@ -8,10 +9,7 @@ import {createHash,createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
 let conn;
 async function db(){conn ||= new MongoClient(process.env.MONGODB_URI,{serverSelectionTimeoutMS:8000}).connect().catch(e=>{conn=null;throw e});return (await conn).db('flashdrop')}
 const digest=s=>createHash('sha256').update(s).digest();
-const signature=s=>createHmac('sha256',process.env.ADMIN_PASSWORD).update('flashdrop-admin:'+s).digest('hex');
 const equal=(a,b)=>timingSafeEqual(digest(String(a)),digest(String(b)));
-function cookie(res,value,max){res.setHeader('Set-Cookie','fd_admin='+value+'; Path=/api/admin; HttpOnly; Secure; SameSite=Strict; Max-Age='+max)}
-function loggedIn(req){const v=String(req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith('fd_admin='))?.slice(9);if(!v)return false;const [expiry,nonce,mac]=v.split('.');return !!nonce&&!!mac&&Number(expiry)>Date.now()&&equal(mac,signature(expiry+'.'+nonce))}
 export default async function handler(req,res){
 res.setHeader('Cache-Control','no-store');
 if(req.method!=='POST')return res.status(405).json({error:'Method not allowed'});
@@ -24,10 +22,10 @@ const minute=Math.floor(Date.now()/60000),ip=digest(String(req.headers['x-real-i
 const r=await d.collection('rate').findOneAndUpdate({_id:'admin:'+ip+':'+minute},{$inc:{count:1},$setOnInsert:{expiresAt:new Date(Date.now()+120000)}},{upsert:true,returnDocument:'after'});
 if(r.count>5)return res.status(429).json({error:'Too many attempts; retry in a minute'});
 if(typeof b.password!=='string'||b.password.length>128||!equal(b.password,process.env.ADMIN_PASSWORD))return res.status(401).json({error:'Incorrect password'});
-const s=(Date.now()+3600000)+'.'+randomBytes(24).toString('hex');cookie(res,s+'.'+signature(s),3600);return res.json({ok:true});
+setAdminCookie(res,issueAdminSession(process.env.ADMIN_PASSWORD),3600);return res.json({ok:true});
 }
-if(!loggedIn(req))return res.status(401).json({error:'Sign in required'});
-if(action==='logout'){cookie(res,'',0);return res.json({ok:true})}
+if(!isAdmin(req))return res.status(401).json({error:'Sign in required'});
+if(action==='logout'){setAdminCookie(res,'',0);return res.json({ok:true})}
 if(action==='list'){
 const now=new Date(),page=Number.isInteger(b.page)?Math.min(Math.max(0,b.page),10000):0,match={};
 if(b.provider==='drive')match.version=4;
