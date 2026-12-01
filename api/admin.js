@@ -54,7 +54,7 @@ return res.json({providers,storagePools,quota,driveStatus,blobLimit:CAPS.blob,bl
 if(action==='pause'){if(typeof b.paused!=='boolean')return res.status(400).json({error:'Invalid setting'});await d.collection('settings').updateOne({_id:'global'},{$set:{paused:b.paused}},{upsert:true});return res.json({ok:true})}
 if(action==='delete'){
 if(typeof b.code!=='string'||!/^\d{6}$/.test(b.code))return res.status(400).json({error:'Invalid transfer'});
-const t=await c.findOneAndUpdate({_id:b.code},{$set:{ready:false,expiresAt:new Date(0)}},{returnDocument:'before'});
+const t=await c.findOneAndUpdate({_id:b.code},{$set:{ready:false,expiresAt:new Date(0)},$unset:{wrappedKey:''}},{returnDocument:'before'});
 if(!t)return res.status(404).json({error:'Transfer not found'});
 const paths=t.version===3?Array.from({length:t.parts},(_,i)=>t.prefix+'/'+i):[t.pathname];
 if(t.version===4){await drive.remove(t.driveId)}else{await storage.remove(providerOf(t),paths.filter(Boolean))}await c.deleteOne({_id:t._id});return res.json({ok:true});
