@@ -9,7 +9,7 @@ const hash=(p,s)=>scryptSync(p,s,32).toString('hex');
 async function database(){connection ||= new MongoClient(process.env.MONGODB_URI,{serverSelectionTimeoutMS:8000}).connect().catch(e=>{connection=null;throw e});return (await connection).db('flashdrop')}
 export default async function handler(req,res){
  res.setHeader('Cache-Control','no-store');
- if(req.method==='GET')return res.json({enabled:enabled(),maxBytes:enabled()?MAX_DRIVE_BYTES:30000000});
+ if(req.method==='GET')return res.json({enabled:enabled(),maxBytes:100000000});
  if(req.method!=='POST')return res.status(405).json({error:'Method not allowed'});
  if(!enabled())return res.status(503).json({error:'Drive storage is not enabled'});
  try{
@@ -25,7 +25,7 @@ export default async function handler(req,res){
 if(b.encrypted!==true)return res.status(400).json({error:'Use the updated encrypted upload page'});
  const settings=await db.collection('settings').findOne({_id:'global'});
  if(settings?.paused)return res.status(503).json({error:'Uploads paused'});
- let expiresAt;try{partBounds(b.size,0);expiresAt=expiry(b.days)}catch(e){return res.status(400).json({error:e.message})}
+ let expiresAt;try{if(b.size>100020000)throw Error('100 MB file limit');partBounds(b.size,0);expiresAt=expiry(b.days)}catch(e){return res.status(400).json({error:e.message})}
  const quota=await drive.quota();
  if(quota.remaining===null)return res.status(503).json({error:'Free quota could not be verified'});
  // Leave 1 GB for the account owner and reserve pending transfers.
