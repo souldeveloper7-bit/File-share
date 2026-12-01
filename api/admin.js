@@ -38,7 +38,7 @@ if(b.filter==='active'){match.ready=true;match.expiresAt={$gt:now}}
 if(b.filter==='expired')match.expiresAt={$lte:now};
 if(b.filter==='pending'){match.ready=false;match.expiresAt={$gt:now}}
 const [rows,total,stats,settings]=await Promise.all([
-c.find(match,{projection:{_id:1,name:1,size:1,createdAt:1,expiresAt:1,ready:1,version:1,provider:1,downloads:1}}).sort({createdAt:-1,_id:1}).skip(page*30).limit(30).toArray(),
+c.find(match,{projection:{_id:1,name:1,size:1,createdAt:1,expiresAt:1,ready:1,version:1,provider:1,encrypted:1,downloads:1}}).sort({createdAt:-1,_id:1}).skip(page*30).limit(30).toArray(),
 c.countDocuments(match),
 c.aggregate([{$group:{_id:null,total:{$sum:1},active:{$sum:{$cond:[{$and:['$ready',{$gt:['$expiresAt',now]}]},1,0]}},expired:{$sum:{$cond:[{$lte:['$expiresAt',now]},1,0]}},bytes:{$sum:{$ifNull:['$size',0]}},downloads:{$sum:{$ifNull:['$downloads',0]}}}}]).toArray(),
 d.collection('settings').findOne({_id:'global'})]);
