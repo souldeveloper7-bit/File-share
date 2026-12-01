@@ -58,7 +58,7 @@ async function clearLocal(job){if(job?.db){try{await clearJob(job.db,job.id)}cat
 function showTransfer(j){current={code:j.code,expiresAt:j.expiresAt};el('outcode').textContent=j.code;el('expires').textContent='Expires '+new Date(j.expiresAt).toLocaleString();el('success').hidden=false;try{prepareQR()}catch{el('qrwrap').hidden=true;qrFile=null}status('result','Transfer created. Save your six-digit code or link; anyone with it can download.','success')}
 function storedJob(j,state){return {id:j.id,createdAt:j.createdAt,size:j.size,init:j.init,state}}
 async function createJob(file){
- const source=await createEncryptedSource(file),j={id:crypto.randomUUID(),createdAt:Date.now(),source,size:source.size,secret:source.secret,token:token(),days:Number(el('days').value),stageIndex:0,next:0,staged:false,db:null};
+ const source=await createEncryptedSource(file),j={id:typeof crypto.randomUUID==='function'?crypto.randomUUID():token(),createdAt:Date.now(),source,size:source.size,secret:source.secret,token:token(),days:Number(el('days').value),stageIndex:0,next:0,staged:false,db:null};
  if(!el('directmode').checked&&await enoughDeviceSpace(j.size)){try{j.db=await openPendingStore()}catch{}}
  return j;
 }
