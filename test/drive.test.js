@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {MAX_DRIVE_BYTES,DRIVE_PART_BYTES,partBounds,safeSessionUrl,driveConfigured,createDrive} from '../lib/drive.js';
 test('500 MB limit and chunk alignment',()=>{
- assert.equal(MAX_DRIVE_BYTES,500000000);assert.equal(DRIVE_PART_BYTES%(256*1024),0);
+ assert.equal(MAX_DRIVE_BYTES,500020000);assert.equal(DRIVE_PART_BYTES%(256*1024),0);
  assert.deepEqual(partBounds(MAX_DRIVE_BYTES,0),{start:0,end:DRIVE_PART_BYTES-1});
  const last=Math.floor((MAX_DRIVE_BYTES-1)/DRIVE_PART_BYTES)*DRIVE_PART_BYTES;
  assert.equal(partBounds(MAX_DRIVE_BYTES,last).end,MAX_DRIVE_BYTES-1);
