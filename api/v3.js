@@ -2,7 +2,7 @@ import {MongoClient} from 'mongodb';
 import {put,get,del} from '@vercel/blob';
 import {randomInt,randomBytes,randomUUID,createHash,scryptSync,timingSafeEqual} from 'node:crypto';
 import {validCode,expiry,safeName} from '../lib/validation.js';
-const PART=2500000,MAX=30000000;
+const PART=2500000,MAX=30020000;
 let conn;
 async function db(){conn ||= new MongoClient(process.env.MONGODB_URI,{serverSelectionTimeoutMS:8000}).connect().catch(e=>{conn=null;throw e});return (await conn).db('flashdrop')}
 const digest=s=>createHash('sha256').update(s).digest('hex');
@@ -18,13 +18,14 @@ const key=digest(ip)+':v3:'+min+':'+(action==='init'?'init':'other');
 const rate=await d.collection('rate').findOneAndUpdate({_id:key},{$inc:{count:1},$setOnInsert:{expiresAt:new Date(Date.now()+120000)}},{upsert:true,returnDocument:'after'});
 if(rate.count>(action==='init'?5:80))return res.status(429).json({error:'Too many requests; retry in a minute'});
 if(action==='init'){
+if(b.encrypted!==true)return res.status(400).json({error:'Use the updated encrypted upload page'});
 const settings=await d.collection('settings').findOne({_id:'global'});if(settings?.paused)return res.status(503).json({error:'Uploads are temporarily paused'});
 if(!Number.isInteger(b.size)||b.size<1||b.size>MAX)return res.status(400).json({error:'File must be between 1 byte and 30 MB'});
 let expiresAt;try{expiresAt=expiry(b.days)}catch(e){return res.status(400).json({error:e.message})}
 const used=await c.aggregate([{$match:{expiresAt:{$gt:new Date()}}},{$group:{_id:null,total:{$sum:{$ifNull:['$size',3000000]}}}}]).toArray();
 if((used[0]?.total||0)+b.size>400000000)return res.status(507).json({error:'Storage capacity temporarily reached'});
 const code=String(randomInt(1000000)).padStart(6,'0'),token=randomBytes(32).toString('hex'),salt=randomUUID(),prefix='v3/'+randomUUID(),parts=Math.ceil(b.size/PART);
-try{await c.insertOne({_id:code,version:3,name:safeName(b.name),size:b.size,expiresAt,createdAt:new Date(),prefix,parts,received:[],ready:false,uploadHash:digest(token),salt,passwordHash:p?hash(p,salt):null,downloads:0})}catch(e){if(e.code===11000)return res.status(409).json({error:'Retry transfer creation'});throw e}
+try{await c.insertOne({_id:code,version:3,encrypted:true,name:'Encrypted file.fdv5',size:b.size,expiresAt,createdAt:new Date(),prefix,parts,received:[],ready:false,uploadHash:digest(token),salt,passwordHash:p?hash(p,salt):null,downloads:0})}catch(e){if(e.code===11000)return res.status(409).json({error:'Retry transfer creation'});throw e}
 return res.status(201).json({code,token,parts,partSize:PART,expiresAt});
 }
 if(!validCode(b.code))return res.status(400).json({error:'Invalid code'});
@@ -46,7 +47,7 @@ await c.updateOne({_id:t._id,ready:false},{$addToSet:{received:b.index}});return
 }
 const t=await c.findOne({_id:b.code,ready:true,expiresAt:{$gt:new Date()}});
 if(!t||!authorized(t,p))return res.status(404).json({error:'Invalid code, password or expired transfer'});
-if(action==='info'){return res.json({name:t.name,size:t.size??null,parts:t.parts??1,legacy:!([3,4].includes(t.version)),provider:t.version===4?'drive':'blob',expiresAt:t.expiresAt})}
+if(action==='info'){return res.json({name:t.name,size:t.size??null,parts:t.parts??1,legacy:!([3,4].includes(t.version)),provider:t.version===4?'drive':'blob',encrypted:t.encrypted===true,expiresAt:t.expiresAt})}
 if(action==='chunk'){
 if(t.version!==3||!Number.isInteger(b.index)||b.index<0||b.index>=t.parts)return res.status(400).json({error:'Invalid part'});
 const blob=await get(t.prefix+'/'+b.index,{access:'private'});if(!blob||blob.statusCode!==200)return res.status(404).json({error:'File unavailable'});
