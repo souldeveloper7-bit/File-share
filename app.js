@@ -45,4 +45,3 @@ el('receive').onsubmit=async e=>{e.preventDefault();const b=el('download');b.dis
 renderHistory();
 refreshLimit();window.addEventListener('pageshow',refreshLimit);el('storagehealth').textContent='Storage: automatic allocation';
 
-let installPrompt;window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();installPrompt=e;el('install').hidden=false});el('install').onclick=async()=>{if(installPrompt){await installPrompt.prompt();installPrompt=null;el('install').hidden=true}};window.addEventListener('appinstalled',()=>{el('install').hidden=true;installPrompt=null});if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
