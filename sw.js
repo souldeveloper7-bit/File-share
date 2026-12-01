@@ -1,2 +1,5 @@
-// No transfer data or secret URLs are cached.
-self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
+// Only public Nearby Web shell assets are cached; never API responses, admin pages, or transfer data.
+const NAME='flashdrop-nearby-v1',ASSETS=['/nearby.html','/nearby.js','/lib/nearby-web.js','/lib/qrcode-generator.js','/lib/jsQR.js'];
+self.addEventListener('install',e=>e.waitUntil((async()=>{const c=await caches.open(NAME);await c.addAll(ASSETS.map(p=>new Request(p,{cache:'reload'})));await self.skipWaiting()})()));
+self.addEventListener('activate',e=>e.waitUntil((async()=>{for(const k of await caches.keys())if(k.startsWith('flashdrop-nearby-')&&k!==NAME)await caches.delete(k);await self.clients.claim()})()));
+self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(e.request.method!=='GET'||u.origin!==self.location.origin||u.search)return;if(ASSETS.includes(u.pathname)){e.respondWith((async()=>{const c=await caches.open(NAME);return await c.match(u.pathname)||fetch(e.request)})());return}if(e.request.mode==='navigate'&&u.pathname==='/'){e.respondWith(fetch(e.request).catch(async()=>await caches.match('/nearby.html')||Response.error()))}});
