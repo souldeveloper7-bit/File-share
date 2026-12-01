@@ -21,6 +21,7 @@ export default async function handler(req,res){
  const rate=await db.collection('rate').findOneAndUpdate({_id:'v4:'+ip+':'+group+':'+Math.floor(Date.now()/60000)},{$inc:{count:1},$setOnInsert:{expiresAt:new Date(Date.now()+120000)}},{upsert:true,returnDocument:'after'});
  if(rate.count>(group==='data'?200:15))return res.status(429).json({error:'Rate limit reached; retry later'});
  if(action==='init'){
+ if(b.encrypted!==true)return res.status(400).json({error:'Use the updated encrypted upload page'});
  const settings=await db.collection('settings').findOne({_id:'global'});
  if(settings?.paused)return res.status(503).json({error:'Uploads paused'});
  let expiresAt;try{partBounds(b.size,0);expiresAt=expiry(b.days)}catch(e){return res.status(400).json({error:e.message})}
@@ -29,9 +30,9 @@ export default async function handler(req,res){
  // Leave 1 GB for the account owner and reserve pending transfers.
  const pending=await c.aggregate([{$match:{version:4,ready:false,expiresAt:{$gt:now}}},{$group:{_id:null,bytes:{$sum:'$size'}}}]).toArray();
  if(quota.remaining-(pending[0]?.bytes||0)-b.size<1000000000)return res.status(507).json({error:'Drive storage capacity reached'});
- const code=String(randomInt(1000000)).padStart(6,'0'),token=randomBytes(32).toString('hex'),salt=randomUUID(),name=safeName(b.name);
+ const code=String(randomInt(1000000)).padStart(6,'0'),token=randomBytes(32).toString('hex'),salt=randomUUID(),name='Encrypted file.fdv5';
  const parts=Math.ceil(b.size/DRIVE_PART_BYTES),fileId=await drive.generateId();
- const record={_id:code,version:4,provider:'drive',driveId:fileId,name,size:b.size,parts,offset:0,expiresAt,createdAt:now,ready:false,uploadHash:digest(token),salt,passwordHash:p?hash(p,salt):null,downloads:0};
+ const record={_id:code,version:4,encrypted:true,provider:'drive',driveId:fileId,name,size:b.size,parts,offset:0,expiresAt,createdAt:now,ready:false,uploadHash:digest(token),salt,passwordHash:p?hash(p,salt):null,downloads:0};
  try{await c.insertOne(record)}catch(e){if(e.code===11000)return res.status(409).json({error:'Retry transfer creation'});throw e}
  const session=await drive.begin({name:'FlashDrop-'+code+'-'+name,size:b.size,fileId});
  await c.updateOne({_id:code},{$set:{session}});
@@ -58,7 +59,7 @@ export default async function handler(req,res){
  }
  const t=await c.findOne({_id:b.code,version:4,ready:true,expiresAt:{$gt:now}});
  if(!t||(t.passwordHash&&!timingSafeEqual(Buffer.from(t.passwordHash,'hex'),Buffer.from(hash(p,t.salt),'hex'))))return res.status(404).json({error:'Invalid code, password or expired transfer'});
- if(action==='info')return res.json({name:t.name,size:t.size,parts:t.parts,expiresAt:t.expiresAt,provider:'drive'});
+ if(action==='info')return res.json({name:t.name,size:t.size,parts:t.parts,expiresAt:t.expiresAt,provider:'drive',encrypted:t.encrypted===true});
  if(action==='chunk'){
  if(!Number.isInteger(b.index)||b.index<0||b.index>=t.parts)return res.status(400).json({error:'Invalid chunk'});
  const {start,end}=partBounds(t.size,b.index*DRIVE_PART_BYTES);
