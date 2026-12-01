@@ -1,10 +1,11 @@
 import {parseCode,linkCode} from '/lib/share-code.js';
-import {encryptFile,decryptFile} from '/lib/encrypted-file.js';
+import {createEncryptedSource,decryptTransport} from '/lib/stream-transfer.js';
+import {openPendingStore,putJob,putPart,listJobs,getPart,clearJob,enoughDeviceSpace} from '/lib/pending-store.js';
 import {bundleFiles} from '/lib/bundle.js';
 import {transferMatrix,drawShareCard,shareMessage} from '/lib/qr-share.js';
 const el=id=>document.getElementById(id);let MAX=100000000,uploadPath='/api/v3';
 async function refreshLimit(){try{const res=await fetch('/api/v3',{cache:'no-store',credentials:'same-origin'});if(!res.ok)throw Error();const j=await res.json();MAX=j.admin===true&&j.maxBytes===500000000?500000000:100000000;}catch{MAX=100000000}el('uploadlimit').textContent='Up to '+MAX/1000000+' MB total';el('limitmetric').textContent=MAX/1000000+' MB';el('rolelabel').textContent=MAX===500000000?'Admin upload mode':'Public upload mode · Admin sign-in unlocks 500 MB';return MAX;}
-let selected=null,current=null,busy=false,qrFile=null;const key='flashdrop.history.v2';
+let selected=null,current=null,busy=false,qrFile=null,uploadJob=null,cancelRequested=false,activeDownload=false;const key='flashdrop.history.v2';
 const link=(code,secret)=>location.origin+(secret?'/?code='+encodeURIComponent(code)+'#key='+encodeURIComponent(secret):'/#code='+encodeURIComponent(code));
 const size=n=>n<1000?n+' B':n<1000000?(n/1000).toFixed(1)+' KB':(n/1000000).toFixed(2)+' MB';
 function status(id,msg,type=''){const node=el(id);node.textContent=msg;node.className='status '+type}
@@ -15,9 +16,9 @@ function renderHistory(){const box=el('history');box.replaceChildren();const h=r
 function theme(value){document.documentElement.dataset.theme=value;el('theme').textContent=value==='dark'?'Light mode':'Dark mode';try{localStorage.setItem('flashdrop.theme',value)}catch{}}
 let initial='dark';try{if(localStorage.getItem('flashdrop.theme')==='light')initial='light'}catch{}theme(initial);el('theme').onclick=()=>theme(document.documentElement.dataset.theme==='dark'?'light':'dark');
 let packing=false;
-async function chooseFiles(files){if(busy||packing)return;const list=Array.from(files);await refreshLimit();if(list.length<=1){select(list[0]);return}packing=true;el('upload').disabled=true;el('drop').disabled=true;status('result','Preparing ZIP on your device…');try{select(await bundleFiles(list,MAX));}catch(e){select(null);status('result',e.message,'error')}finally{packing=false;el('upload').disabled=false;el('drop').disabled=false}}
-el('usetext').onclick=()=>{if(busy||packing)return;const value=el('quicktext').value;if(!value.trim()){status('result','Enter text first.','error');return}select(new File([value],'FlashDrop-note.txt',{type:'text/plain'}));el('quicktext').value='';};
-function select(f){if(busy)return;if(!f){selected=null;el('file').value='';el('selected').hidden=true;return}if(!f.size||f.size>MAX){select(null);status('result','Choose a non-empty file within the current upload limit.','error');return}selected=f;el('filename').textContent=f.name+' · '+size(f.size);el('selected').hidden=false;status('result','File ready')}
+async function chooseFiles(files){if(busy||packing||uploadJob)return;const list=Array.from(files);packing=true;el('upload').disabled=true;el('drop').disabled=true;try{await refreshLimit();if(list.length<=1){select(list[0]);return}status('result','Preparing ZIP on your device…');select(await bundleFiles(list,MAX))}catch(e){select(null);status('result',e.message,'error')}finally{packing=false;syncUploadControls()}}
+el('usetext').onclick=()=>{if(busy||packing||uploadJob)return;const value=el('quicktext').value;if(!value.trim()){status('result','Enter text first.','error');return}select(new File([value],'FlashDrop-note.txt',{type:'text/plain'}));el('quicktext').value='';};
+function select(f){if(busy||uploadJob)return;if(!f){selected=null;el('file').value='';el('selected').hidden=true;return}if(!f.size||f.size>MAX){select(null);status('result','Choose a non-empty file within the current upload limit.','error');return}selected=f;el('filename').textContent=f.name+' · '+size(f.size);el('selected').hidden=false;status('result','File ready')}
 el('drop').onclick=()=>el('file').click();el('file').onchange=()=>chooseFiles(el('file').files);el('remove').onclick=()=>select(null);
 for(const type of ['dragover','dragenter'])el('drop').addEventListener(type,e=>{e.preventDefault();el('drop').classList.add('drag')});for(const type of ['dragleave','drop'])el('drop').addEventListener(type,e=>{e.preventDefault();el('drop').classList.remove('drag');if(type==='drop')chooseFiles(e.dataTransfer.files)});
 const syncDays=()=>document.querySelectorAll('[data-days]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.days===el('days').value)));document.querySelectorAll('[data-days]').forEach(b=>b.onclick=()=>{el('days').value=b.dataset.days;syncDays()});el('days').oninput=syncDays;
@@ -31,15 +32,102 @@ let paused=false;
 const pauseButton=document.createElement('button');pauseButton.type='button';pauseButton.textContent='Pause transfer';pauseButton.hidden=true;el('progress').after(pauseButton);
 pauseButton.onclick=()=>{paused=!paused;pauseButton.textContent=paused?'Resume transfer':'Pause transfer'};
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-async function retryPart(work,i,canPause){for(let attempt=0;;attempt++){while(canPause&&paused)await delay(250);try{return await work(i)}catch(e){if(attempt>=3||(e.status>=400&&e.status<500&&e.status!==429))throw e;await delay(e.status===429?Math.min(65,e.retryAfter+1)*1000:800*2**attempt)}}}
-async function parallelParts(count,concurrency,work,progress,canPause=false){
+const stopped=()=>cancelRequested;
+function assertRunning(stop=()=>false){if(stop())throw Error('Transfer interrupted')}
+async function wait(ms,stop){for(let n=0;n<ms;n+=250){assertRunning(stop);await delay(Math.min(250,ms-n))}}
+async function retryPart(work,i,canPause=false,stop=()=>false,retry409=false){
+ for(let attempt=0;;attempt++){assertRunning(stop);while(canPause&&paused)await wait(250,stop);try{return await work(i)}catch(e){if(attempt>=3||(e.status>=400&&e.status<500&&e.status!==429&&!(retry409&&e.status===409)))throw e;await wait(e.status===429?Math.min(65,e.retryAfter+1)*1000:e.status===409?2000:800*2**attempt,stop)}}
+}
+async function parallelParts(count,concurrency,work,progress,canPause=false,stop=()=>false){
  let next=0,done=0,failure=null;
- const run=async()=>{while(!failure&&next<count){const i=next++;try{await retryPart(work,i,canPause);progress(++done,i)}catch(e){failure=e;return}}};
+ const run=async()=>{while(!failure&&!stop()&&next<count){const i=next++;try{await retryPart(work,i,canPause,()=>!!failure||stop(),canPause);progress(++done,i)}catch(e){failure??=e;return}}};
  await Promise.all(Array.from({length:Math.min(count,concurrency)},run));
- if(failure)throw failure;
+ if(failure)throw failure;assertRunning(stop);
 }
 async function encode(blob){const bytes=new Uint8Array(await blob.arrayBuffer());let raw='';for(let i=0;i<bytes.length;i+=8192)raw+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(raw)}
-el('send').onsubmit=async e=>{e.preventDefault();if(busy||packing)return;if(!selected){status('result','Choose a file first.','error');return}await refreshLimit();const f=selected,route=uploadPath;if(f.size>MAX){status('result','File exceeds current limit.','error');return;}busy=true;paused=false;pauseButton.hidden=false;pauseButton.textContent='Pause transfer';el('upload').disabled=true;el('drop').disabled=true;el('remove').disabled=true;el('progress').hidden=false;el('progress').value=0;el('success').hidden=true;el('qrwrap').hidden=true;current=null;qrFile=null;status('result','Encrypting on your device…');try{const sealed=await encryptFile(f,n=>{el('progress').value=Math.round(n*20)});const init=await (await request({action:'init',encrypted:true,size:sealed.file.size,days:Number(el('days').value),keyMode:'short',fileKey:sealed.secret},route)).json();if(init.shortCode!==true)throw Error('Short-code service not available. Refresh the page.');let sent=0;const started=performance.now();await parallelParts(init.parts,route==='/api/v4'?1:Math.min(3,navigator.connection?.saveData?1:3),async i=>{const data=await encode(sealed.file.slice(i*init.partSize,(i+1)*init.partSize));await request({action:'part',code:init.code,token:init.token,index:i,data},route)},(done,i)=>{sent+=Math.min(init.partSize,sealed.file.size-i*init.partSize);const speed=sent/Math.max(.1,(performance.now()-started)/1000);el('progress').value=Math.round(20+sent/sealed.file.size*80);status('result',size(sent)+' / '+size(sealed.file.size)+' · '+size(speed)+'/s · ~'+Math.ceil((sealed.file.size-sent)/Math.max(1,speed))+' s left')},true);const j=await (await request({action:'finish',code:init.code,token:init.token},route)).json();current={code:j.code,expiresAt:j.expiresAt};el('outcode').textContent=j.code;el('expires').textContent='Expires '+new Date(j.expiresAt).toLocaleString();el('success').hidden=false;try{prepareQR()}catch{el('qrwrap').hidden=true;qrFile=null}status('result','Transfer created. Save your six-digit code or link; anyone with it can download.','success')}catch(err){status('result',err.message,'error')}finally{paused=false;pauseButton.hidden=true;busy=false;el('upload').disabled=false;el('drop').disabled=false;el('remove').disabled=false;el('progress').hidden=true}};
+function token(){return Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('')}
+function syncUploadControls(){
+ el('upload').disabled=busy||packing||uploadJob?.needsRestart===true;
+ el('upload').textContent=uploadJob?'Resume upload':'Encrypt & share ↗';
+ el('drop').disabled=busy||packing||!!uploadJob;el('remove').disabled=busy||packing||!!uploadJob;
+ el('usetext').disabled=busy||packing||!!uploadJob;el('directmode').disabled=busy||!!uploadJob;
+ el('cancelupload').hidden=!uploadJob;el('cancelupload').disabled=cancelRequested;
+}
+function resetJob(){uploadJob=null;selected=null;el('file').value='';el('selected').hidden=true;cancelRequested=false}
+async function clearLocal(job){if(job?.db){try{await clearJob(job.db,job.id)}catch{}job.db.close()}}
+function showTransfer(j){current={code:j.code,expiresAt:j.expiresAt};el('outcode').textContent=j.code;el('expires').textContent='Expires '+new Date(j.expiresAt).toLocaleString();el('success').hidden=false;try{prepareQR()}catch{el('qrwrap').hidden=true;qrFile=null}status('result','Transfer created. Save your six-digit code or link; anyone with it can download.','success')}
+function storedJob(j,state){return {id:j.id,createdAt:j.createdAt,size:j.size,init:j.init,state}}
+async function createJob(file){
+ const source=await createEncryptedSource(file),j={id:crypto.randomUUID(),createdAt:Date.now(),source,size:source.size,secret:source.secret,token:token(),days:Number(el('days').value),stageIndex:0,next:0,staged:false,db:null};
+ if(!el('directmode').checked&&await enoughDeviceSpace(j.size)){try{j.db=await openPendingStore()}catch{}}
+ return j;
+}
+async function prepareJob(j){
+ if(!j.init){
+  j.init=await retryPart(async()=> (await request({action:'init',encrypted:true,size:j.size,days:j.days,keyMode:'short',fileKey:j.secret,uploadToken:j.token})).json(),0,false,stopped,true);
+  if(j.init.shortCode!==true)throw Error('Short-code service unavailable. Refresh the page.');
+  j.secret=null;
+ }
+ assertRunning(stopped);
+ if(!j.db||j.staged)return;
+ if(!j.recorded){await putJob(j.db,storedJob(j,'preparing'));j.recorded=true}
+ while(j.stageIndex<j.init.parts){assertRunning(stopped);while(paused)await wait(250,stopped);
+  if(!j.stagePending)j.stagePending=await j.source.read(Math.min(j.init.partSize,j.size-j.stageIndex*j.init.partSize));
+  try{await putPart(j.db,j.id,j.stageIndex,j.stagePending)}catch{throw Error('Temporary device storage is full. Cancel this upload and select Direct streaming to avoid staging.')}
+  j.stagePending=null;j.stageIndex++;el('progress').value=Math.round(20*j.stageIndex/j.init.parts);status('result','Encrypting into temporary device storage · '+j.stageIndex+'/'+j.init.parts);
+ }
+ await putJob(j.db,storedJob(j,'ready'));j.staged=true;j.source=null;selected=null;
+}
+async function cancelJob(){
+ const j=uploadJob;if(!j){resetJob();return}
+ if(j.init){
+  try{const result=await retryPart(async()=> (await request({action:'cancel',code:j.init.code,token:j.init.token})).json(),0,false,()=>false,true);
+   await clearLocal(j);resetJob();if(result.ready){showTransfer(result);return}status('result',result.message||'Upload cancelled.','success');
+  }catch(e){if(e.status===404||e.status===410){await clearLocal(j);resetJob();status('result','Expired upload cleared.','success')}else{cancelRequested=false;status('result','Could not confirm cancellation. Retry Cancel upload: '+e.message,'error');throw e}}
+ }else{await clearLocal(j);resetJob();status('result','Upload cancelled. Any unconfirmed allocation will expire automatically.','success')}
+}
+el('cancelupload').onclick=async()=>{cancelRequested=true;paused=false;syncUploadControls();if(busy){status('result','Cancelling after active requests finish…');return}busy=true;try{await cancelJob()}catch{}finally{busy=false;cancelRequested=false;syncUploadControls()}};
+async function sendJob(j){
+ await prepareJob(j);assertRunning(stopped);
+ const info=await retryPart(async()=> (await request({action:'uploadStatus',code:j.init.code,token:j.init.token})).json(),0,true,stopped,true);
+ if(info.ready)return {code:j.init.code,expiresAt:info.expiresAt};
+ const received=new Set(info.received),partSize=j.init.partSize;
+ let sent=[...received].reduce((n,i)=>n+Math.min(partSize,j.size-i*partSize),0),startSent=sent;const started=performance.now();
+ const progress=n=>{sent+=n;const speed=(sent-startSent)/Math.max(.1,(performance.now()-started)/1000);el('progress').value=Math.round((j.staged?20:0)+(j.staged?80:100)*sent/j.size);status('result',size(sent)+' / '+size(j.size)+' · '+size(speed)+'/s · ~'+Math.ceil((j.size-sent)/Math.max(1,speed))+' s left')};
+ const send=async(index,blob)=>{if(!blob)throw Error('Temporary encrypted part missing; cancel and restart');await request({action:'part',code:j.init.code,token:j.init.token,index,data:await encode(blob)})};
+ if(j.staged){
+  const missing=Array.from({length:j.init.parts},(_,i)=>i).filter(i=>!received.has(i));
+  await parallelParts(missing.length,navigator.connection?.saveData?1:3,async i=>send(missing[i],await getPart(j.db,j.id,missing[i])),(_,i)=>progress(Math.min(partSize,j.size-missing[i]*partSize)),true,stopped);
+ }else{
+  for(let i=0;i<j.next;i++)if(!received.has(i))throw Error('An acknowledged part is missing; cancel and restart this upload.');
+  while(j.next<j.init.parts){assertRunning(stopped);while(paused)await wait(250,stopped);const i=j.next,n=Math.min(partSize,j.size-i*partSize);
+   if(!j.pending)j.pending=await j.source.read(n);
+   if(!received.has(i)){await retryPart(()=>send(i,j.pending),i,true,stopped,true);progress(n)}
+   j.pending=null;j.next++;
+  }
+ }
+ assertRunning(stopped);return retryPart(async()=> (await request({action:'finish',code:j.init.code,token:j.init.token})).json(),0,true,stopped,true);
+}
+el('send').onsubmit=async e=>{
+ e.preventDefault();if(busy||packing||uploadJob?.needsRestart)return;if(!selected&&!uploadJob){status('result','Choose a file first.','error');return}
+ busy=true;cancelRequested=false;paused=false;pauseButton.hidden=false;pauseButton.textContent='Pause transfer';syncUploadControls();el('progress').hidden=false;el('progress').value=0;el('success').hidden=true;el('qrwrap').hidden=true;current=null;qrFile=null;
+ try{
+  if(!uploadJob){await refreshLimit();const f=selected;if(!f||f.size>MAX)throw Error('File exceeds current upload limit.');uploadJob=await createJob(f);syncUploadControls();status('result',uploadJob.db?'Preparing encrypted resume storage…':'Direct low-memory streaming…')}
+  const result=await sendJob(uploadJob);await clearLocal(uploadJob);resetJob();showTransfer(result);
+ }catch(err){if(cancelRequested){try{await cancelJob()}catch{}}else{status('result',err.message+(uploadJob?' — Resume or cancel this upload.':''),'error')}}
+ finally{paused=false;cancelRequested=false;busy=false;pauseButton.hidden=true;el('progress').hidden=true;syncUploadControls()}
+};
+async function restorePending(){
+ try{const db=await openPendingStore(),all=await listJobs(db),now=Date.now();
+ for(const j of all)if(Date.parse(j.init?.expiresAt)<=now)await clearJob(db,j.id);
+ const j=all.filter(x=>x.init&&Date.parse(x.init.expiresAt)>now).sort((a,b)=>b.createdAt-a.createdAt)[0];
+ if(!j||busy||packing||uploadJob||selected){db.close();return}
+ uploadJob={...j,db,staged:j.state==='ready',needsRestart:j.state!=='ready'};
+ el('selected').hidden=false;el('filename').textContent='Interrupted encrypted transfer · '+size(j.size);
+ status('result',uploadJob.needsRestart?'Preparation was interrupted. Cancel and select your files again.':'Encrypted transfer recovered from temporary device storage. Tap Resume upload.');
+ syncUploadControls();
+ }catch{}
+}
 el('copycode').onclick=async()=>{if(current&&await copy(current.code))status('result','Code copied.','success')};el('copylink').onclick=async()=>{if(current&&await copy(link(current.code,current.secret)))status('result','Link copied.','success')};function prepareQR(){
  const url=link(current.code);
  const canvas=el('qrcanvas');
@@ -59,7 +147,32 @@ el('share').onclick=async()=>{if(!current)return;const url=link(current.code),me
  }catch(e){if(e.name!=='AbortError')status('result','This app may not accept QR and text together. Use Copy link and Save QR image.','error')}
 };
 el('clear').onclick=()=>save([]);
-el('receive').onsubmit=async e=>{e.preventDefault();const b=el('download');b.disabled=true;el('downprogress').hidden=false;el('downprogress').value=0;status('status','Retrieving transfer…');try{const {locator:code,secret:legacySecret}=parseCode(el('code').value),password=el('rpw').value;const info=await (await request({action:'info',code,password})).json();const secret=info.shortCode?info.fileKey:legacySecret,grant=info.grant;let file,name=info.name;if(info.encrypted&&!/^[A-Za-z0-9_-]{43}$/.test(secret))throw Error('For an older transfer, paste its original full code');if(!info.encrypted&&secret)throw Error('This is an older, unencrypted transfer. Use its original six-digit code.');if(info.legacy){const r=await request({action:'download',code,password},'/api/transfer');file=await r.blob();name=r.headers.get('X-Filename')||name}else{const parts=[];let total=0;const started=performance.now();const route=info.provider==='drive'?'/api/v4':'/api/v3';await parallelParts(info.parts,3,async i=>{const r=await request({action:'chunk',code,password,grant,index:i},route);const data=await r.arrayBuffer();parts[i]=data;total+=data.byteLength},done=>{el('downprogress').value=Math.round(done/info.parts*100);status('status',size(total)+' / '+size(info.size)+' · '+size(total/Math.max(.1,(performance.now()-started)/1000))+'/s')});if(total!==info.size)throw Error('File incomplete. Try again.');file=new Blob(parts,{type:'application/octet-stream'});if(info.encrypted){status('status','Decrypting on your device…');try{const opened=await decryptFile(file,secret);file=opened.file;name=opened.name}catch{throw Error('Wrong key or damaged encrypted file. No file saved.')}}await request({action:'complete',code,password,grant},route).catch(()=>{})}const u=URL.createObjectURL(file);const a=document.createElement('a');a.href=u;a.download=name||'file';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),10000);el('rpw').value='';el('code').value='';status('status',info.encrypted?'Decrypted file ready.':'Legacy download ready.','success')}catch(err){status('status',err.message,'error')}finally{b.disabled=false;el('downprogress').hidden=true}};
+el('streamsavewrap').hidden=typeof window.showSaveFilePicker!=='function';
+el('receive').onsubmit=async e=>{
+ e.preventDefault();if(activeDownload)return;activeDownload=true;const b=el('download');b.disabled=true;el('downprogress').hidden=false;el('downprogress').value=0;status('status','Retrieving transfer…');
+ let sink=null;
+ try{
+  const {locator:code,secret:legacySecret}=parseCode(el('code').value),password=el('rpw').value;
+  if(!el('streamsavewrap').hidden&&el('streamsave').checked){const handle=await window.showSaveFilePicker({suggestedName:'FlashDrop-download'});sink=await handle.createWritable()}
+  const info=await(await request({action:'info',code,password})).json(),secret=info.shortCode?info.fileKey:legacySecret,grant=info.grant;let file,name=info.name;
+  if(info.encrypted&&!/^[A-Za-z0-9_-]{43}$/.test(secret))throw Error('For an older transfer, paste its original full code');
+  if(!info.encrypted&&secret)throw Error('This is an older, unencrypted transfer. Use its original six-digit code.');
+  if(info.legacy){const r=await request({action:'download',code,password},'/api/transfer');file=await r.blob();name=r.headers.get('X-Filename')||name}
+  else{
+   const route=info.provider==='drive'?'/api/v4':'/api/v3',partSize=info.provider==='drive'?3*1024*1024:2500000;
+   let total=0;const started=performance.now();
+   const fetchPart=async i=>{const r=await request({action:'chunk',code,password,grant,index:i},route),data=await r.arrayBuffer();total+=data.byteLength;el('downprogress').value=Math.round(total/info.size*100);status('status',size(total)+' / '+size(info.size)+' · '+size(total/Math.max(.1,(performance.now()-started)/1000))+'/s');return data};
+   if(info.encrypted){const opened=await decryptTransport({size:info.size,parts:info.parts,partSize,secret,sink,getPart:i=>retryPart(fetchPart,i)});file=opened.file;name=opened.name}
+   else{const parts=[];await parallelParts(info.parts,3,async i=>{parts[i]=await fetchPart(i)},()=>{});if(total!==info.size)throw Error('File incomplete. Try again.');file=new Blob(parts,{type:'application/octet-stream'})}
+   await request({action:'complete',code,password,grant},route).catch(()=>{})
+  }
+  if(sink){if(file)await sink.write(file);await sink.close();sink=null;status('status','File saved successfully.','success')}
+  else{const u=URL.createObjectURL(file),a=document.createElement('a');a.href=u;a.download=name||'file';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),60000);status('status',info.encrypted?'Decrypted file ready.':'Legacy download ready.','success')}
+  el('rpw').value='';el('code').value='';
+ }catch(err){if(sink)try{await sink.abort()}catch{}status('status',err.name==='OperationError'?'Encrypted file verification failed. No complete file was saved.':err.name==='AbortError'?'Download cancelled.':err.message,'error')}
+ finally{activeDownload=false;b.disabled=false;el('downprogress').hidden=true}
+};
 renderHistory();
+syncUploadControls();restorePending();
 refreshLimit();window.addEventListener('pageshow',refreshLimit);el('storagehealth').textContent='Storage: automatic allocation';
 
