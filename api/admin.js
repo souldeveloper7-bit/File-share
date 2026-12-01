@@ -1,7 +1,9 @@
 import {createDrive,driveConfigured} from '../lib/drive.js';
 const drive=createDrive();
 import {MongoClient} from 'mongodb';
-import {del} from '@vercel/blob';
+import {createStorage} from '../lib/storage-router.js';
+import {CAPS,LABELS,configured,providerOf,usagePipeline} from '../lib/storage-policy.js';
+const storage=createStorage();
 import {createHash,createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
 let conn;
 async function db(){conn ||= new MongoClient(process.env.MONGODB_URI,{serverSelectionTimeoutMS:8000}).connect().catch(e=>{conn=null;throw e});return (await conn).db('flashdrop')}
@@ -29,10 +31,11 @@ if(action==='logout'){cookie(res,'',0);return res.json({ok:true})}
 if(action==='list'){
 const now=new Date(),page=Number.isInteger(b.page)?Math.min(Math.max(0,b.page),10000):0,match={};
 if(b.provider==='drive')match.version=4;
-if(b.provider==='blob')match.version={$ne:4};
+if(b.provider==='blob'){match.version={$ne:4};match.provider={$in:[null,'blob']};}
+if(['r2','supabase'].includes(b.provider))match.provider=b.provider;
 if(typeof b.search==='string'&&b.search.trim()){
  const term=b.search.trim().slice(0,100);
- match.$or=[{_id:term},{$expr:{$gte:[{$indexOfCP:[{$toLower:{$ifNull:['$name','']}},term.toLowerCase()]},0]}}];
+ match.$or=[{_id:term},{$expr:{$gte:[{$indexOfCP:[{$toLower:{$ifNull:['$name','']}},{$literal:term.toLowerCase()}]},0]}}];
 }
 if(b.filter==='active'){match.ready=true;match.expiresAt={$gt:now}}
 if(b.filter==='expired')match.expiresAt={$lte:now};
@@ -42,11 +45,13 @@ c.find(match,{projection:{_id:1,name:1,size:1,createdAt:1,expiresAt:1,ready:1,ve
 c.countDocuments(match),
 c.aggregate([{$group:{_id:null,total:{$sum:1},active:{$sum:{$cond:[{$and:['$ready',{$gt:['$expiresAt',now]}]},1,0]}},expired:{$sum:{$cond:[{$lte:['$expiresAt',now]},1,0]}},bytes:{$sum:{$ifNull:['$size',0]}},downloads:{$sum:{$ifNull:['$downloads',0]}}}}]).toArray(),
 d.collection('settings').findOne({_id:'global'})]);
-const activeReservations=await c.aggregate([{$match:{expiresAt:{$gt:now}}},{$group:{_id:null,bytes:{$sum:{$ifNull:['$size',3000000]}}}}]).toArray();
-const blobReservation=activeReservations[0]?.bytes||0;
-const providers=await c.aggregate([{$group:{_id:{$cond:[{$eq:['$version',4]},'drive','blob']},bytes:{$sum:{$ifNull:['$size',0]}},files:{$sum:1}}}]).toArray();
+const providers=await c.aggregate(usagePipeline()).toArray();
+const used=Object.fromEntries(providers.map(p=>[p._id,p.bytes]));
+const enabled=configured();
+const storagePools=Object.keys(CAPS).map(id=>({id,label:LABELS[id],enabled:enabled[id],limit:CAPS[id],reserved:used[id]||0,free:enabled[id]?Math.max(0,CAPS[id]-(used[id]||0)):null,files:providers.find(p=>p._id===id)?.files||0}));
+const blobReservation=used.blob||0;
 let quota=null,driveStatus='not configured';if(driveConfigured()){try{quota=await drive.quota();driveStatus=process.env.GOOGLE_DRIVE_ENABLED==='true'?'enabled':'authorized, disabled'}catch{driveStatus='authorization error'}}
-return res.json({providers,quota,driveStatus,blobLimit:400000000,blobReservation,blobFree:Math.max(0,400000000-blobReservation),rows,total,stats:stats[0]||{total:0,active:0,expired:0,bytes:0,downloads:0},paused:!!settings?.paused,page});
+return res.json({providers,storagePools,quota,driveStatus,blobLimit:CAPS.blob,blobReservation,blobFree:Math.max(0,CAPS.blob-blobReservation),rows,total,stats:stats[0]||{total:0,active:0,expired:0,bytes:0,downloads:0},paused:!!settings?.paused,page});
 }
 if(action==='pause'){if(typeof b.paused!=='boolean')return res.status(400).json({error:'Invalid setting'});await d.collection('settings').updateOne({_id:'global'},{$set:{paused:b.paused}},{upsert:true});return res.json({ok:true})}
 if(action==='delete'){
@@ -54,7 +59,7 @@ if(typeof b.code!=='string'||!/^\d{6}$/.test(b.code))return res.status(400).json
 const t=await c.findOneAndUpdate({_id:b.code},{$set:{ready:false,expiresAt:new Date(0)}},{returnDocument:'before'});
 if(!t)return res.status(404).json({error:'Transfer not found'});
 const paths=t.version===3?Array.from({length:t.parts},(_,i)=>t.prefix+'/'+i):[t.pathname];
-if(t.version===4){await drive.remove(t.driveId)}else{await del(paths.filter(Boolean))}await c.deleteOne({_id:t._id});return res.json({ok:true});
+if(t.version===4){await drive.remove(t.driveId)}else{await storage.remove(providerOf(t),paths.filter(Boolean))}await c.deleteOne({_id:t._id});return res.json({ok:true});
 }
 return res.status(400).json({error:'Invalid action'});
 }catch(e){console.error('Admin error',e.name);return res.status(503).json({error:'Admin service temporarily unavailable'})}
