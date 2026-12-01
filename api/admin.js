@@ -1,3 +1,4 @@
+import {readFactor,factorVersion,consumeFactor,newEnrollment,verifyEnrollment} from '../lib/admin-totp.js';
 import {purgeTransfer} from '../lib/purge-transfer.js';
 import {issueAdminSession,isAdmin,setAdminCookie} from '../lib/admin-session.js';
 import {createDrive,driveConfigured} from '../lib/drive.js';
@@ -18,15 +19,42 @@ if(!process.env.ADMIN_PASSWORD)return res.status(503).json({error:'Admin not con
 if(req.headers['sec-fetch-site']==='cross-site')return res.status(403).json({error:'Forbidden'});
 try{
 const b=req.body||{},d=await db(),c=d.collection('transfers'),action=b.action;
+const factor=await readFactor(d),fv=factorVersion(factor);
 if(action==='login'){
 const minute=Math.floor(Date.now()/60000),ip=digest(String(req.headers['x-real-ip']||req.socket?.remoteAddress||'unknown')).toString('hex');
 const r=await d.collection('rate').findOneAndUpdate({_id:'admin:'+ip+':'+minute},{$inc:{count:1},$setOnInsert:{expiresAt:new Date(Date.now()+120000)}},{upsert:true,returnDocument:'after'});
 if(r.count>5)return res.status(429).json({error:'Too many attempts; retry in a minute'});
 if(typeof b.password!=='string'||b.password.length>128||!equal(b.password,process.env.ADMIN_PASSWORD))return res.status(401).json({error:'Incorrect password'});
-setAdminCookie(res,issueAdminSession(process.env.ADMIN_PASSWORD),3600);return res.json({ok:true});
+if(fv&&!await consumeFactor(d,factor,b.otp))return res.status(401).json({error:'Authenticator or unused recovery code required'});
+setAdminCookie(res,issueAdminSession(process.env.ADMIN_PASSWORD,Date.now(),fv),3600);return res.json({ok:true});
 }
-if(!isAdmin(req))return res.status(401).json({error:'Sign in required'});
+if(!isAdmin(req,process.env.ADMIN_PASSWORD,Date.now(),fv))return res.status(401).json({error:'Sign in required'});
 if(action==='logout'){setAdminCookie(res,'',0);return res.json({ok:true})}
+if(['totpBegin','totpEnable','totpDisable'].includes(action)){
+ const minute=Math.floor(Date.now()/60000),ip=digest(String(req.headers['x-real-ip']||req.socket?.remoteAddress||'unknown')).toString('hex');
+ const rate=await d.collection('rate').findOneAndUpdate({_id:'admin-factor:'+ip+':'+minute},{$inc:{count:1},$setOnInsert:{expiresAt:new Date(Date.now()+120000)}},{upsert:true,returnDocument:'after'});
+ if(rate.count>5)return res.status(429).json({error:'Too many attempts; retry in a minute'});
+ if(typeof b.password!=='string'||b.password.length>128||!equal(b.password,process.env.ADMIN_PASSWORD))return res.status(401).json({error:'Incorrect password'});
+ const settings=d.collection('settings');
+ if(action==='totpBegin'){
+  if(fv)return res.status(409).json({error:'Authenticator already enabled'});
+  const setup=newEnrollment();
+  try{await settings.updateOne({_id:'admin-totp',enabled:{$ne:true}},{$set:{enabled:false,pending:setup.pending}},{upsert:true})}catch(e){if(e.code===11000)return res.status(409).json({error:'Authenticator settings changed; reload'});throw e}
+  return res.json({setupKey:setup.key,recoveryCodes:setup.recovery,expiresIn:600});
+ }
+ if(action==='totpEnable'){
+  if(fv)return res.status(409).json({error:'Authenticator already enabled'});
+  const p=factor?.pending,counter=verifyEnrollment(p,b.otp);
+  if(counter===null)return res.status(400).json({error:'Invalid authenticator code or setup expired'});
+  const r=await settings.updateOne({_id:'admin-totp',enabled:{$ne:true},'pending.version':p.version,'pending.expiresAt':{$gt:new Date()}},{$set:{enabled:true,version:p.version,wrapped:p.wrapped,recoveryHashes:p.recoveryHashes,lastCounter:counter},$unset:{pending:''}});
+  if(!r.modifiedCount)return res.status(409).json({error:'Setup changed or expired'});
+  setAdminCookie(res,issueAdminSession(process.env.ADMIN_PASSWORD,Date.now(),p.version),3600);return res.json({ok:true,enabled:true});
+ }
+ if(!fv||!await consumeFactor(d,factor,b.otp))return res.status(400).json({error:'Current authenticator or unused recovery code required'});
+ const r=await settings.updateOne({_id:'admin-totp',enabled:true,version:fv},{$set:{enabled:false},$unset:{wrapped:'',recoveryHashes:'',lastCounter:'',pending:'',version:''}});
+ if(!r.modifiedCount)return res.status(409).json({error:'Authenticator settings changed'});
+ setAdminCookie(res,'',0);return res.json({ok:true,enabled:false});
+}
 if(action==='list'){
 const now=new Date(),page=Number.isInteger(b.page)?Math.min(Math.max(0,b.page),10000):0,match={};
 if(b.provider==='drive')match.version=4;
@@ -38,6 +66,7 @@ if(typeof b.search==='string'&&b.search.trim()){
 }
 if(b.filter==='active'){match.ready=true;match.expiresAt={$gt:now}}
 if(b.filter==='expired')match.expiresAt={$lte:now};
+if(b.filter==='cleanup'){match.expiresAt={$lte:now};match.$and=[{$or:[{deletePending:true},{expiresAt:new Date(0)}]}]}
 if(b.filter==='pending'){match.ready=false;match.expiresAt={$gt:now}}
 const [rows,total,stats,settings]=await Promise.all([
 c.find(match,{projection:{_id:1,name:1,size:1,createdAt:1,expiresAt:1,ready:1,version:1,provider:1,encrypted:1,downloads:1,deletePending:1,deleteError:1,deletedAt:1,lastCleanupAttempt:1}}).sort({createdAt:-1,_id:1}).skip(page*30).limit(30).toArray(),
@@ -50,7 +79,7 @@ const enabled=configured();
 const storagePools=Object.keys(CAPS).map(id=>({id,label:LABELS[id],enabled:enabled[id],limit:CAPS[id],reserved:used[id]||0,free:enabled[id]?Math.max(0,CAPS[id]-(used[id]||0)):null,files:providers.find(p=>p._id===id)?.files||0}));
 const blobReservation=used.blob||0;
 let quota=null,driveStatus='not configured';if(driveConfigured()){try{quota=await drive.quota();driveStatus=process.env.GOOGLE_DRIVE_ENABLED==='true'?'enabled':'authorized, disabled'}catch{driveStatus='authorization error'}}
-return res.json({providers,storagePools,quota,driveStatus,blobLimit:CAPS.blob,blobReservation,blobFree:Math.max(0,CAPS.blob-blobReservation),rows,total,stats:stats[0]||{total:0,active:0,expired:0,bytes:0,downloads:0},paused:!!settings?.paused,page});
+return res.json({providers,storagePools,quota,driveStatus,blobLimit:CAPS.blob,blobReservation,blobFree:Math.max(0,CAPS.blob-blobReservation),rows,total,stats:stats[0]||{total:0,active:0,expired:0,bytes:0,downloads:0},paused:!!settings?.paused,page,totpEnabled:!!fv,recoveryRemaining:factor?.enabled?(factor.recoveryHashes||[]).length:0});
 }
 if(action==='pause'){if(typeof b.paused!=='boolean')return res.status(400).json({error:'Invalid setting'});await d.collection('settings').updateOne({_id:'global'},{$set:{paused:b.paused}},{upsert:true});return res.json({ok:true})}
 if(action==='delete'){
