@@ -1,3 +1,4 @@
+import {purgeTransfer} from '../lib/purge-transfer.js';
 import {issueAdminSession,isAdmin,setAdminCookie} from '../lib/admin-session.js';
 import {createDrive,driveConfigured} from '../lib/drive.js';
 const drive=createDrive();
@@ -39,7 +40,7 @@ if(b.filter==='active'){match.ready=true;match.expiresAt={$gt:now}}
 if(b.filter==='expired')match.expiresAt={$lte:now};
 if(b.filter==='pending'){match.ready=false;match.expiresAt={$gt:now}}
 const [rows,total,stats,settings]=await Promise.all([
-c.find(match,{projection:{_id:1,name:1,size:1,createdAt:1,expiresAt:1,ready:1,version:1,provider:1,encrypted:1,downloads:1}}).sort({createdAt:-1,_id:1}).skip(page*30).limit(30).toArray(),
+c.find(match,{projection:{_id:1,name:1,size:1,createdAt:1,expiresAt:1,ready:1,version:1,provider:1,encrypted:1,downloads:1,deletePending:1,deleteError:1,deletedAt:1,lastCleanupAttempt:1}}).sort({createdAt:-1,_id:1}).skip(page*30).limit(30).toArray(),
 c.countDocuments(match),
 c.aggregate([{$group:{_id:null,total:{$sum:1},active:{$sum:{$cond:[{$and:['$ready',{$gt:['$expiresAt',now]}]},1,0]}},expired:{$sum:{$cond:[{$lte:['$expiresAt',now]},1,0]}},bytes:{$sum:{$ifNull:['$size',0]}},downloads:{$sum:{$ifNull:['$downloads',0]}}}}]).toArray(),
 d.collection('settings').findOne({_id:'global'})]);
@@ -54,10 +55,9 @@ return res.json({providers,storagePools,quota,driveStatus,blobLimit:CAPS.blob,bl
 if(action==='pause'){if(typeof b.paused!=='boolean')return res.status(400).json({error:'Invalid setting'});await d.collection('settings').updateOne({_id:'global'},{$set:{paused:b.paused}},{upsert:true});return res.json({ok:true})}
 if(action==='delete'){
 if(typeof b.code!=='string'||!/^\d{6}$/.test(b.code))return res.status(400).json({error:'Invalid transfer'});
-const t=await c.findOneAndUpdate({_id:b.code},{$set:{ready:false,expiresAt:new Date(0)},$unset:{wrappedKey:''}},{returnDocument:'before'});
+const t=await c.findOneAndUpdate({_id:b.code},{$set:{ready:false,expiresAt:new Date(0),deletePending:true,deletedAt:new Date()},$unset:{wrappedKey:''}},{returnDocument:'before'});
 if(!t)return res.status(404).json({error:'Transfer not found'});
-const paths=t.version===3?Array.from({length:t.parts},(_,i)=>t.prefix+'/'+i):[t.pathname];
-if(t.version===4){await drive.remove(t.driveId)}else{await storage.remove(providerOf(t),paths.filter(Boolean))}await c.deleteOne({_id:t._id});return res.json({ok:true});
+const result=await purgeTransfer(c,t,storage,drive);return res.status(result.deleted?200:202).json({ok:result.deleted,cleanupPending:!result.deleted,message:result.message||'Transfer cleanup pending.'});
 }
 return res.status(400).json({error:'Invalid action'});
 }catch(e){console.error('Admin error',e.name);return res.status(503).json({error:'Admin service temporarily unavailable'})}
