@@ -21,7 +21,8 @@ export default async function handler(req,res){
  const rate=await db.collection('rate').findOneAndUpdate({_id:'v4:'+ip+':'+group+':'+Math.floor(Date.now()/60000)},{$inc:{count:1},$setOnInsert:{expiresAt:new Date(Date.now()+120000)}},{upsert:true,returnDocument:'after'});
  if(rate.count>(group==='data'?200:15))return res.status(429).json({error:'Rate limit reached; retry later'});
  if(action==='init'){
- if(b.encrypted!==true)return res.status(400).json({error:'Use the updated encrypted upload page'});
+ if(p)return res.status(400).json({error:'New transfers use a secure download code only'});
+if(b.encrypted!==true)return res.status(400).json({error:'Use the updated encrypted upload page'});
  const settings=await db.collection('settings').findOne({_id:'global'});
  if(settings?.paused)return res.status(503).json({error:'Uploads paused'});
  let expiresAt;try{partBounds(b.size,0);expiresAt=expiry(b.days)}catch(e){return res.status(400).json({error:e.message})}
