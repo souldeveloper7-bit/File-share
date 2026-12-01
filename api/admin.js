@@ -28,6 +28,12 @@ if(!loggedIn(req))return res.status(401).json({error:'Sign in required'});
 if(action==='logout'){cookie(res,'',0);return res.json({ok:true})}
 if(action==='list'){
 const now=new Date(),page=Number.isInteger(b.page)?Math.min(Math.max(0,b.page),10000):0,match={};
+if(b.provider==='drive')match.version=4;
+if(b.provider==='blob')match.version={$ne:4};
+if(typeof b.search==='string'&&b.search.trim()){
+ const term=b.search.trim().slice(0,100);
+ match.$or=[{_id:term},{name:{$regex:term.replace(/[.*+?^${}()|[\]\\]/g,'\\if(b.filter==='active')'),$options:'i'}}];
+}
 if(b.filter==='active'){match.ready=true;match.expiresAt={$gt:now}}
 if(b.filter==='expired')match.expiresAt={$lte:now};
 if(b.filter==='pending'){match.ready=false;match.expiresAt={$gt:now}}
@@ -36,9 +42,11 @@ c.find(match,{projection:{_id:1,name:1,size:1,createdAt:1,expiresAt:1,ready:1,ve
 c.countDocuments(match),
 c.aggregate([{$group:{_id:null,total:{$sum:1},active:{$sum:{$cond:[{$and:['$ready',{$gt:['$expiresAt',now]}]},1,0]}},expired:{$sum:{$cond:[{$lte:['$expiresAt',now]},1,0]}},bytes:{$sum:{$ifNull:['$size',0]}},downloads:{$sum:{$ifNull:['$downloads',0]}}}}]).toArray(),
 d.collection('settings').findOne({_id:'global'})]);
+const activeReservations=await c.aggregate([{$match:{expiresAt:{$gt:now}}},{$group:{_id:null,bytes:{$sum:{$ifNull:['$size',3000000]}}}}]).toArray();
+const blobReservation=activeReservations[0]?.bytes||0;
 const providers=await c.aggregate([{$group:{_id:{$cond:[{$eq:['$version',4]},'drive','blob']},bytes:{$sum:{$ifNull:['$size',0]}},files:{$sum:1}}}]).toArray();
 let quota=null,driveStatus='not configured';if(driveConfigured()){try{quota=await drive.quota();driveStatus=process.env.GOOGLE_DRIVE_ENABLED==='true'?'enabled':'authorized, disabled'}catch{driveStatus='authorization error'}}
-return res.json({providers,quota,driveStatus,rows,total,stats:stats[0]||{total:0,active:0,expired:0,bytes:0,downloads:0},paused:!!settings?.paused,page});
+return res.json({providers,quota,driveStatus,blobLimit:400000000,blobReservation,blobFree:Math.max(0,400000000-blobReservation),rows,total,stats:stats[0]||{total:0,active:0,expired:0,bytes:0,downloads:0},paused:!!settings?.paused,page});
 }
 if(action==='pause'){if(typeof b.paused!=='boolean')return res.status(400).json({error:'Invalid setting'});await d.collection('settings').updateOne({_id:'global'},{$set:{paused:b.paused}},{upsert:true});return res.json({ok:true})}
 if(action==='delete'){
