@@ -18,6 +18,7 @@ const key=digest(ip)+':v3:'+min+':'+(action==='init'?'init':'other');
 const rate=await d.collection('rate').findOneAndUpdate({_id:key},{$inc:{count:1},$setOnInsert:{expiresAt:new Date(Date.now()+120000)}},{upsert:true,returnDocument:'after'});
 if(rate.count>(action==='init'?5:80))return res.status(429).json({error:'Too many requests; retry in a minute'});
 if(action==='init'){
+if(p)return res.status(400).json({error:'New transfers use a secure download code only'});
 if(b.encrypted!==true)return res.status(400).json({error:'Use the updated encrypted upload page'});
 const settings=await d.collection('settings').findOne({_id:'global'});if(settings?.paused)return res.status(503).json({error:'Uploads are temporarily paused'});
 if(!Number.isInteger(b.size)||b.size<1||b.size>MAX)return res.status(400).json({error:'File must be between 1 byte and 30 MB'});
