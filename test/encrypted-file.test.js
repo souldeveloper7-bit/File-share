@@ -1,0 +1,20 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {webcrypto} from 'node:crypto';
+if(!globalThis.crypto)globalThis.crypto=webcrypto;
+import {encryptFile,decryptFile,MAX_OVERHEAD} from '../lib/encrypted-file.js';
+test('encrypted container round trip, hides name, handles binary and chunk boundary',async()=>{
+ const bytes=new Uint8Array(1048583);crypto.getRandomValues(bytes.subarray(0,65536));bytes[1048582]=99;
+ const original=new File([bytes],'example-private.bin');
+ const {file,secret}=await encryptFile(original);
+ assert.ok(file.size>original.size&&file.size-original.size<MAX_OVERHEAD);
+ assert.equal((await file.text()).includes(original.name),false);
+ const result=await decryptFile(file,secret);assert.equal(result.name,original.name);
+ assert.deepEqual(new Uint8Array(await result.file.arrayBuffer()),bytes);
+ const wrong=(await encryptFile(new File(['x'],'x'))).secret;
+ await assert.rejects(decryptFile(file,wrong));
+ const tampered=new Uint8Array(await file.arrayBuffer());tampered[tampered.length-1]^=1;
+ await assert.rejects(decryptFile(new Blob([tampered]),secret));
+ await assert.rejects(decryptFile(file.slice(0,-1),secret));
+ await assert.rejects(decryptFile(new Blob([file,new Uint8Array([0])]),secret));
+});
