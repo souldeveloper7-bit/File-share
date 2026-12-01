@@ -1,0 +1,5 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {purgeTransfer,isCleanupPending} from '../lib/purge-transfer.js';
+function db(){return {updates:[],deleted:0,async updateOne(f,u){this.updates.push(u);return {matchedCount:1}},async deleteOne(){this.deleted++}}}
+const row={_id:'123456',version:3,provider:'b2',prefix:'v3/example',parts:2,expiresAt:new Date(0)};
+test('B2 authorization failure retains cleanup metadata and reservation',async()=>{const c=db(),e=Object.assign(Error('failed'),{name:'B2HTTP401'});const out=await purgeTransfer(c,row,{remove:async()=>{throw e}},{});assert.equal(out.deleted,false);assert.equal(out.code,'B2_AUTH');assert.equal(c.deleted,0);assert.equal(c.updates[0].$set.ready,false);assert.equal(c.updates[0].$unset.wrappedKey,'');assert.equal(c.updates[1].$set.deletePending,true);assert.ok(isCleanupPending(row))});
+test('confirmed cleanup removes metadata and releases reservation',async()=>{const c=db();const out=await purgeTransfer(c,row,{remove:async(p,paths)=>{assert.equal(p,'b2');assert.deepEqual(paths,['v3/example/0','v3/example/1'])}},{});assert.equal(out.deleted,true);assert.equal(c.deleted,1)});
