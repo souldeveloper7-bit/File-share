@@ -1,3 +1,4 @@
+import {purgeTransfer} from '../lib/purge-transfer.js';
 import {readFactor,factorVersion} from '../lib/admin-totp.js';
 import {keyConfigured,validFileKey,wrapFileKey,unwrapFileKey,accessGrant,validGrant} from '../lib/key-vault.js';
 import {uploadLimit,validUploadSize,ADMIN_LIMIT} from '../lib/admin-session.js';
@@ -7,7 +8,11 @@ import {CAPS,configured,providerOf,selectProvider,usagePipeline} from '../lib/st
 const storage=createStorage();
 import {randomInt,randomBytes,randomUUID,createHash,scryptSync,timingSafeEqual} from 'node:crypto';
 import {validCode,expiry,safeName} from '../lib/validation.js';
-const PART=2500000;
+const PART=2500000,IDLE_MS=2*3600000,WRITE_LEASE_MS=120000;
+const validToken=t=>typeof t==='string'&&/^[a-f0-9]{64}$/.test(t);
+const uploadExpiry=()=>new Date(Date.now()+IDLE_MS);
+const activeUpload=(code,token,now=new Date())=>({_id:code,version:3,ready:false,uploadHash:digest(token),expiresAt:{$gt:now},$or:[{uploadExpiresAt:{$exists:false}},{uploadExpiresAt:{$gt:now}}]});
+const allocationReply=(t,token)=>({code:t._id,token,parts:t.parts,partSize:PART,expiresAt:t.expiresAt,provider:providerOf(t),shortCode:t.keyMode==='short',ready:t.ready===true});
 let conn;
 async function db(){conn ||= new MongoClient(process.env.MONGODB_URI,{serverSelectionTimeoutMS:8000}).connect().catch(e=>{conn=null;throw e});return (await conn).db('flashdrop')}
 async function roleLimit(req,d){if(!String(req.headers?.cookie||'').includes('fd_admin_v2='))return 100000000;try{return uploadLimit(req,process.env.ADMIN_PASSWORD,factorVersion(await readFactor(d||await db())))}catch{return 100000000}}
@@ -24,6 +29,7 @@ const key=digest(ip)+':v3:'+min+':'+(action==='init'?'init':action==='part'?'upl
 const rate=await d.collection('rate').findOneAndUpdate({_id:key},{$inc:{count:1},$setOnInsert:{expiresAt:new Date(Date.now()+120000)}},{upsert:true,returnDocument:'after'});
 if(rate.count>(action==='init'?5:['part','chunk'].includes(action)?120:30)){res.setHeader('Retry-After',String(Math.ceil((60000-Date.now()%60000)/1000)));return res.status(429).json({error:'Too many requests; retry in a minute'})}
 if(action==='init'){
+if(b.uploadToken!==undefined&&!validToken(b.uploadToken))return res.status(400).json({error:'Invalid upload token'});
 const short=b.keyMode==='short';
 if(short&&(!keyConfigured()||!validFileKey(b.fileKey)))return res.status(400).json({error:'Short-code encryption unavailable or invalid key'});
 if(!short&&b.fileKey!==undefined)return res.status(400).json({error:'Invalid key mode'});
@@ -33,37 +39,66 @@ const settings=await d.collection('settings').findOne({_id:'global'});if(setting
 const maxBytes=uploadLimit(req);if(!validUploadSize(b.size,maxBytes))return res.status(400).json({error:'Upload limit is '+(maxBytes/1000000)+' MB. Admin sign-in is required for larger transfers.'});
 let expiresAt;try{expiresAt=expiry(b.days)}catch(e){return res.status(400).json({error:e.message})}
 const available=configured();
-if(available.b2)available.b2=await storage.checkB2();
+const health=await Promise.all(Object.keys(available).filter(p=>available[p]).map(async p=>[p,await storage.checkProvider(p)]));
+for(const [p,healthy] of health)available[p]=healthy;
+if(!Object.values(available).some(Boolean))return res.status(503).json({error:'No healthy storage provider is available'});
 const allocations=d.collection('settings'),owner=randomUUID(),stamp=new Date();
 let lock;
 try{lock=await allocations.findOneAndUpdate({_id:'storage-allocation',$or:[{leaseUntil:{$lte:stamp}},{leaseUntil:{$exists:false}}]},{$set:{owner,leaseUntil:new Date(Date.now()+30000)}},{upsert:true,returnDocument:'after'})}catch(e){if(e.code===11000)return res.status(503).json({error:'Storage allocation busy; try again'});throw e}
 if(lock?.owner!==owner)return res.status(503).json({error:'Storage allocation busy; try again'});
 try{
+if(b.uploadToken){
+ const existing=await c.findOne({version:3,uploadHash:digest(b.uploadToken),expiresAt:{$gt:new Date()},deletePending:{$ne:true}});
+ if(existing){if(existing.size!==b.size||((existing.keyMode==='short')!==short)||short&&unwrapFileKey(existing.wrappedKey,existing._id,existing.prefix)!==b.fileKey)return res.status(409).json({error:'Upload token already belongs to another file'});return res.status(201).json(allocationReply(existing,b.uploadToken))}
+}
 const used=Object.fromEntries((await c.aggregate(usagePipeline()).toArray()).map(x=>[x._id,x.bytes]));
 const provider=selectProvider(b.size,used,available);
 if(!provider)return res.status(507).json({error:'Connected storage capacity temporarily reached'});
-const code=String(randomInt(1000000)).padStart(6,'0'),token=randomBytes(32).toString('hex'),salt=randomUUID(),prefix='v3/'+randomUUID(),parts=Math.ceil(b.size/PART);
+const code=String(randomInt(1000000)).padStart(6,'0'),token=b.uploadToken||randomBytes(32).toString('hex'),salt=randomUUID(),prefix='v3/'+randomUUID(),parts=Math.ceil(b.size/PART);
 const wrapped=short?wrapFileKey(b.fileKey,code,prefix):null;
-try{await c.insertOne({_id:code,version:3,provider,encrypted:true,...(short?{keyMode:'short',wrappedKey:wrapped}:{}),name:'Encrypted file.fdv5',size:b.size,expiresAt,createdAt:new Date(),prefix,parts,received:[],ready:false,uploadHash:digest(token),salt,passwordHash:p?hash(p,salt):null,downloads:0})}catch(e){if(e.code===11000)return res.status(409).json({error:'Retry transfer creation'});throw e}
+try{await c.insertOne({_id:code,version:3,provider,encrypted:true,...(short?{keyMode:'short',wrappedKey:wrapped}:{}),name:'Encrypted file.fdv5',size:b.size,expiresAt,createdAt:new Date(),uploadExpiresAt:uploadExpiry(),prefix,parts,received:[],ready:false,uploadHash:digest(token),salt,passwordHash:p?hash(p,salt):null,downloads:0})}catch(e){if(e.code===11000)return res.status(409).json({error:'Retry transfer creation'});throw e}
 return res.status(201).json({code,token,parts,partSize:PART,expiresAt,provider,shortCode:short});
 }finally{await allocations.updateOne({_id:'storage-allocation',owner},{$unset:{owner:'',leaseUntil:''}})}
 }
 if(!validCode(b.code))return res.status(400).json({error:'Invalid code'});
-if(action==='part'||action==='finish'){
-if(typeof b.token!=='string'||b.token.length!==64)return res.status(403).json({error:'Invalid upload authorization'});
-const t=await c.findOne({_id:b.code,version:3,ready:false,uploadHash:digest(b.token),expiresAt:{$gt:new Date()}});
+if(['part','finish','uploadStatus','cancel'].includes(action)){
+if(!validToken(b.token))return res.status(403).json({error:'Invalid upload authorization'});
+const now=new Date(),base={_id:b.code,version:3,uploadHash:digest(b.token)},t=await c.findOne(base);
 if(!t)return res.status(404).json({error:'Upload unavailable'});
-if(action==='finish'){
-if(t.received.length!==t.parts)return res.status(409).json({error:'Missing file parts'});
-const updated=await c.updateOne({_id:t._id,ready:false,uploadHash:digest(b.token)},{$set:{ready:true},$unset:{uploadHash:''}});
-if(!updated.modifiedCount)return res.status(409).json({error:'Transfer already finalized'});
-return res.json({code:t._id,expiresAt:t.expiresAt});
+if(action==='cancel'){
+ if(t.ready&&new Date(t.expiresAt)>now)return res.json({ok:false,ready:true,code:t._id,expiresAt:t.expiresAt});
+ const row=await c.findOneAndUpdate({...base,ready:false},{$set:{expiresAt:new Date(0),deletePending:true,ready:false},$unset:{wrappedKey:''}},{returnDocument:'before'});
+ if(!row)return res.status(409).json({error:'Upload state changed; retry'});
+ const result=await purgeTransfer(c,row,storage,{});
+ return res.status(result.deleted?200:202).json({ok:true,cleanupPending:!result.deleted,message:result.deleted?'Upload cancelled and storage removed.':'Upload cancelled. Storage cleanup pending.'});
 }
+if(new Date(t.expiresAt)<=now||t.deletePending||(!t.ready&&t.uploadExpiresAt&&new Date(t.uploadExpiresAt)<=now))return res.status(410).json({error:'Upload expired'});
+if(action==='uploadStatus')return res.json({ready:t.ready===true,received:t.received||[],parts:t.parts,expiresAt:t.expiresAt,provider:providerOf(t)});
+if(action==='finish'){
+ if(t.ready)return res.json({code:t._id,expiresAt:t.expiresAt});
+ if(t.received.length!==t.parts)return res.status(409).json({error:'Missing file parts'});
+ const updated=await c.updateOne({...activeUpload(b.code,b.token),prefix:t.prefix},{$set:{ready:true},$unset:{uploadExpiresAt:''}});
+ if(!updated.modifiedCount){const latest=await c.findOne({...base,prefix:t.prefix,ready:true,expiresAt:{$gt:new Date()}});if(!latest)return res.status(409).json({error:'Transfer state changed; retry'});}
+ return res.json({code:t._id,expiresAt:t.expiresAt});
+}
+if(t.ready)return res.status(409).json({error:'Transfer already finalized'});
 if(!Number.isInteger(b.index)||b.index<0||b.index>=t.parts||typeof b.data!=='string'||b.data.length>3400000||!/^[A-Za-z0-9+/]*={0,2}$/.test(b.data))return res.status(400).json({error:'Invalid file part'});
 const data=Buffer.from(b.data,'base64'),expected=Math.min(PART,t.size-b.index*PART);
 if(data.length!==expected)return res.status(400).json({error:'Invalid part size'});
-await storage.write(providerOf(t),t.prefix+'/'+b.index,data);
-await c.updateOne({_id:t._id,ready:false},{$addToSet:{received:b.index}});return res.json({received:b.index});
+if(t.received.includes(b.index))return res.json({received:b.index});
+const writer=randomUUID(),filter={...activeUpload(b.code,b.token),prefix:t.prefix,received:{$ne:b.index},writers:{$not:{$elemMatch:{index:b.index,until:{$gt:now}}}}};
+const locked=await c.updateOne(filter,{$push:{writers:{id:writer,index:b.index,until:new Date(Date.now()+WRITE_LEASE_MS)}},$set:{uploadExpiresAt:uploadExpiry()}});
+if(!locked.modifiedCount){
+ const latest=await c.findOne({...base,prefix:t.prefix});
+ if(latest?.received?.includes(b.index)&&!latest.deletePending)return res.json({received:b.index});
+ res.setHeader('Retry-After','2');return res.status(409).json({error:'Chunk busy or upload cancelled'});
+}
+try{
+ await storage.write(providerOf(t),t.prefix+'/'+b.index,data);
+ const saved=await c.updateOne({...activeUpload(b.code,b.token),prefix:t.prefix},{$addToSet:{received:b.index},$set:{uploadExpiresAt:uploadExpiry()}});
+ if(!saved.matchedCount)return res.status(410).json({error:'Upload cancelled or expired'});
+ return res.json({received:b.index});
+}finally{await c.updateOne({...base,prefix:t.prefix},{$pull:{writers:{id:writer}}})}
 }
 // Limit code redemption across IPs as well as per IP; no key is returned for pending or expired files.
 if(action==='info'){
