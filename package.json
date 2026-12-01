@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@vercel/blob": "^2.0.0",
-    "mongodb": "^6.21.0"
+    "mongodb": "^6.21.0",
+    "@aws-sdk/client-s3": "^3.850.0"
   }
 }
