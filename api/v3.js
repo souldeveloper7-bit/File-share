@@ -1,29 +1,30 @@
+import {uploadLimit,validUploadSize,ADMIN_LIMIT} from '../lib/admin-session.js';
 import {MongoClient} from 'mongodb';
 import {createStorage} from '../lib/storage-router.js';
 import {CAPS,configured,providerOf,selectProvider,usagePipeline} from '../lib/storage-policy.js';
 const storage=createStorage();
 import {randomInt,randomBytes,randomUUID,createHash,scryptSync,timingSafeEqual} from 'node:crypto';
 import {validCode,expiry,safeName} from '../lib/validation.js';
-const PART=2500000,MAX=100020000;
+const PART=2500000;
 let conn;
 async function db(){conn ||= new MongoClient(process.env.MONGODB_URI,{serverSelectionTimeoutMS:8000}).connect().catch(e=>{conn=null;throw e});return (await conn).db('flashdrop')}
 const digest=s=>createHash('sha256').update(s).digest('hex');
 const hash=(p,s)=>scryptSync(p,s,32).toString('hex');
 const authorized=(t,p)=>!t.passwordHash||timingSafeEqual(Buffer.from(t.passwordHash,'hex'),Buffer.from(hash(p,t.salt),'hex'));
 export default async function handler(req,res){
-res.setHeader('Cache-Control','no-store');if(req.method!=='POST')return res.status(405).json({error:'Method not allowed'});
+res.setHeader('Cache-Control','no-store');if(req.method==='GET'){const maxBytes=uploadLimit(req);return res.json({maxBytes,admin:maxBytes===ADMIN_LIMIT})}if(req.method!=='POST')return res.status(405).json({error:'Method not allowed'});
 try{
 const b=req.body||{},p=b.password??'',action=b.action;
 if(typeof p!=='string'||p.length>128)return res.status(400).json({error:'Invalid password'});
 const d=await db(),c=d.collection('transfers'),ip=String(req.headers['x-real-ip']||req.socket?.remoteAddress||'unknown'),min=Math.floor(Date.now()/60000);
 const key=digest(ip)+':v3:'+min+':'+(action==='init'?'init':action==='part'?'upload':action==='chunk'?'download':'other');
 const rate=await d.collection('rate').findOneAndUpdate({_id:key},{$inc:{count:1},$setOnInsert:{expiresAt:new Date(Date.now()+120000)}},{upsert:true,returnDocument:'after'});
-if(rate.count>(action==='init'?5:['part','chunk'].includes(action)?120:30))return res.status(429).json({error:'Too many requests; retry in a minute'});
+if(rate.count>(action==='init'?5:['part','chunk'].includes(action)?120:30)){res.setHeader('Retry-After',String(Math.ceil((60000-Date.now()%60000)/1000)));return res.status(429).json({error:'Too many requests; retry in a minute'})}
 if(action==='init'){
 if(p)return res.status(400).json({error:'New transfers use a secure download code only'});
 if(b.encrypted!==true)return res.status(400).json({error:'Use the updated encrypted upload page'});
 const settings=await d.collection('settings').findOne({_id:'global'});if(settings?.paused)return res.status(503).json({error:'Uploads are temporarily paused'});
-if(!Number.isInteger(b.size)||b.size<1||b.size>MAX)return res.status(400).json({error:'File must be between 1 byte and 100 MB'});
+const maxBytes=uploadLimit(req);if(!validUploadSize(b.size,maxBytes))return res.status(400).json({error:'Upload limit is '+(maxBytes/1000000)+' MB. Admin sign-in is required for larger transfers.'});
 let expiresAt;try{expiresAt=expiry(b.days)}catch(e){return res.status(400).json({error:e.message})}
 const available=configured();
 if(available.b2)available.b2=await storage.checkB2();
