@@ -1,4 +1,16 @@
-import test from 'node:test';import assert from 'node:assert/strict';import {base32,totpAt,matchTOTP,newEnrollment,verifyEnrollment,consumeFactor,factorVersion} from '../lib/admin-totp.js';import {issueAdminSession,isAdmin,uploadLimit} from '../lib/admin-session.js';
+import test from 'node:test';import assert from 'node:assert/strict';import {unwrapFileKey} from '../lib/key-vault.js';
+import {base32,totpAt,matchTOTP,newEnrollment,verifyEnrollment,consumeFactor,factorVersion} from '../lib/admin-totp.js';import {issueAdminSession,isAdmin,uploadLimit} from '../lib/admin-session.js';
 test('RFC 6238 SHA1 vector and authenticator time window',()=>{const seed=Buffer.from('12345678901234567890');assert.equal(base32(seed),'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');assert.equal(totpAt(seed,1,8),'94287082');assert.equal(matchTOTP(seed,'287082',59000),1);assert.equal(matchTOTP(seed,'wrong',59000),null)});
 test('2FA activation invalidates password-only admin cookies',()=>{const p='test',now=Date.now(),f='ab'.repeat(16),req={headers:{cookie:'fd_admin_v2='+issueAdminSession(p,now)}};assert.equal(isAdmin(req,p,now,f),false);const fresh={headers:{cookie:'fd_admin_v2='+issueAdminSession(p,now,f)}};assert.equal(isAdmin(fresh,p,now,f),true);assert.equal(uploadLimit(fresh,p,f),500000000)});
 test('enrollment stores encrypted seed, expires, and produces eight recovery codes',()=>{const old=process.env.FLASHDROP_KEY_WRAP_V1;process.env.FLASHDROP_KEY_WRAP_V1='11'.repeat(32);try{const e=newEnrollment(1000);assert.equal(e.key.length,52);assert.equal(e.recovery.length,8);assert.ok(!JSON.stringify(e.pending).includes(e.key));assert.equal(verifyEnrollment(e.pending,'123456',601001),null);assert.equal(factorVersion({enabled:true,version:e.pending.version,wrapped:e.pending.wrapped}),e.pending.version)}finally{if(old===undefined)delete process.env.FLASHDROP_KEY_WRAP_V1;else process.env.FLASHDROP_KEY_WRAP_V1=old}});
+
+test('valid enrollment, consumed OTP and recovery codes are one-time',async()=>{
+ const old=process.env.FLASHDROP_KEY_WRAP_V1;process.env.FLASHDROP_KEY_WRAP_V1='22'.repeat(32);
+ try{const now=Date.now(),enrollment=newEnrollment(now),p=enrollment.pending,seed=Buffer.from(unwrapFileKey(p.wrapped,'admin','totp:'+p.version),'base64url'),counter=Math.floor(now/30000),otp=totpAt(seed,counter);
+ assert.equal(verifyEnrollment(p,otp,now),counter);
+ const factor={enabled:true,version:p.version,wrapped:p.wrapped,lastCounter:counter-1,recoveryHashes:[...p.recoveryHashes]};
+ const db={collection:()=>({updateOne:async(q,u)=>{assert.equal(q.version,factor.version);if(q.lastCounter){if(!(factor.lastCounter<q.lastCounter.$lt))return {modifiedCount:0};factor.lastCounter=u.$set.lastCounter;return {modifiedCount:1}}if(!factor.recoveryHashes.includes(q.recoveryHashes))return {modifiedCount:0};factor.recoveryHashes=factor.recoveryHashes.filter(x=>x!==u.$pull.recoveryHashes);return {modifiedCount:1}}})};
+ assert.equal(await consumeFactor(db,factor,otp,now),true);assert.equal(await consumeFactor(db,factor,otp,now),false);assert.equal(await consumeFactor(db,factor,enrollment.recovery[0],now),true);assert.equal(await consumeFactor(db,factor,enrollment.recovery[0],now),false);assert.equal(await consumeFactor(db,factor,'invalid',now),false);
+ const before={headers:{cookie:'fd_admin_v2='+issueAdminSession('test',now)}};assert.equal(isAdmin(before,'test',now,factorVersion({enabled:false,version:'cd'.repeat(16)})),false);
+ }finally{if(old===undefined)delete process.env.FLASHDROP_KEY_WRAP_V1;else process.env.FLASHDROP_KEY_WRAP_V1=old}
+});
