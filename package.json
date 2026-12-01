@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test",
-    "build": "node --test"
+    "build": "node --test && node scripts/build-pwa.js"
   },
   "dependencies": {
     "@vercel/blob": "^2.0.0",
