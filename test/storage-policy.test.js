@@ -1,0 +1,62 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {webcrypto} from 'node:crypto';
+if(!globalThis.crypto)globalThis.crypto=webcrypto;
+import {CAPS,configured,selectProvider,providerOf,usagePipeline} from '../lib/storage-policy.js';
+import {createStorage} from '../lib/storage-router.js';
+import {encryptFile,decryptFile} from '../lib/encrypted-file.js';
+import {makeCode,parseCode} from '../lib/share-code.js';
+test('Blob capacity increased conservatively; disconnected providers not selected',()=>{
+ const enabled=configured({BLOB_READ_WRITE_TOKEN:'mock'});
+ assert.deepEqual(enabled,{blob:true,supabase:false,r2:false});
+ assert.equal(CAPS.blob,800000000);
+ assert.equal(selectProvider(100000000,{blob:700000000},enabled),'blob');
+ assert.equal(selectProvider(100000001,{blob:700000000},enabled),null);
+});
+test('Enabled pools spill over without exceeding reserved capacity',()=>{
+ const enabled={blob:true,supabase:true,r2:true};
+ assert.equal(selectProvider(100000000,{supabase:750000000},enabled),'r2');
+ assert.equal(selectProvider(100000000,{supabase:750000000,r2:8950000000},enabled),'blob');
+ assert.equal(selectProvider(100000000,{supabase:750000000,r2:8950000000,blob:750000000},enabled),null);
+ assert.throws(()=>selectProvider(0,{},enabled));
+});
+test('External providers need explicit activation and complete credentials',()=>{
+ const env={SUPABASE_URL:'https://example.supabase.co',SUPABASE_SERVICE_KEY:'mock',SUPABASE_BUCKET:'private',R2_ACCOUNT_ID:'mock',R2_ACCESS_KEY_ID:'mock',R2_SECRET_ACCESS_KEY:'mock',R2_BUCKET:'mock'};
+ assert.equal(configured(env).supabase,false);assert.equal(configured(env).r2,false);
+ assert.equal(configured({...env,FLASHDROP_SUPABASE_ENABLED:'true'}).supabase,true);
+ assert.equal(configured({...env,FLASHDROP_R2_ENABLED:'true',R2_BUCKET:''}).r2,false);
+});
+test('Provider identities and reserved accounting preserve old transfers',()=>{
+ assert.equal(providerOf({version:3}),'blob');assert.equal(providerOf({version:4}),'drive');
+ assert.equal(providerOf({version:3,provider:'supabase'}),'supabase');
+ assert.equal(usagePipeline().length,1);assert.ok(usagePipeline()[0].$group);
+});
+test('Supabase private chunk transport mock: write, read, delete and safe path',async()=>{
+ const original=globalThis.fetch, calls=[];
+ const path='v3/12345678-1234-1234-1234-123456789abc/0';
+ try{
+ globalThis.fetch=async(url,opts)=>{
+  calls.push({url,method:opts.method});
+  assert.equal(opts.headers.authorization,'Bearer mock-key');
+  if(opts.method==='GET')return new Response(Uint8Array.of(1,2,3));
+  if(opts.method==='DELETE')assert.deepEqual(JSON.parse(opts.body),{prefixes:[path]});
+  return new Response(null,{status:200});
+ };
+ const storage=createStorage({SUPABASE_URL:'https://example.supabase.co',SUPABASE_SERVICE_KEY:'mock-key',SUPABASE_BUCKET:'private'});
+ await storage.write('supabase',path,Buffer.from([1,2,3]));
+ assert.deepEqual(await storage.read('supabase',path),Buffer.from([1,2,3]));
+ await storage.remove('supabase',[path]);
+ assert.ok(calls[1].url.includes('/object/authenticated/private/'));
+ assert.equal(calls[2].url,'https://example.supabase.co/storage/v1/object/private');
+ await assert.rejects(storage.write('supabase','../bad',Buffer.from([1])));
+ await assert.rejects(createStorage({SUPABASE_URL:'https://other.example',SUPABASE_BUCKET:'private'}).read('supabase',path));
+ }finally{globalThis.fetch=original}
+});
+test('Single-code authenticated encryption round trip and incorrect key rejection',async()=>{
+ const data=new Uint8Array(1048583);data[1048582]=99;
+ const sealed=await encryptFile(new File([data],'test.bin'));
+ const {secret}=parseCode(makeCode('012345',sealed.secret));
+ const opened=await decryptFile(sealed.file,secret);
+ assert.equal(opened.name,'test.bin');assert.deepEqual(new Uint8Array(await opened.file.arrayBuffer()),data);
+ await assert.rejects(decryptFile(sealed.file,'A'.repeat(43)));
+});
