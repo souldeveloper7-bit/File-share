@@ -8,13 +8,13 @@ import {encryptFile,decryptFile} from '../lib/encrypted-file.js';
 import {makeCode,parseCode} from '../lib/share-code.js';
 test('Blob capacity increased conservatively; disconnected providers not selected',()=>{
  const enabled=configured({BLOB_READ_WRITE_TOKEN:'mock'});
- assert.deepEqual(enabled,{blob:true,supabase:false,r2:false});
+ assert.deepEqual(enabled,{blob:true,supabase:false,r2:false,b2:false});
  assert.equal(CAPS.blob,1000000000);
  assert.equal(selectProvider(100000000,{blob:900000000},enabled),'blob');
  assert.equal(selectProvider(100000001,{blob:900000000},enabled),null);
 });
 test('Enabled pools spill over without exceeding reserved capacity',()=>{
- const enabled={blob:true,supabase:true,r2:true};
+ const enabled={blob:true,supabase:true,r2:true,b2:false};
  assert.equal(selectProvider(100000000,{supabase:950000000},enabled),'r2');
  assert.equal(selectProvider(100000000,{supabase:950000000,r2:8950000000},enabled),'blob');
  assert.equal(selectProvider(100000000,{supabase:950000000,r2:8950000000,blob:950000000},enabled),null);
@@ -59,4 +59,10 @@ test('Single-code authenticated encryption round trip and incorrect key rejectio
  const opened=await decryptFile(sealed.file,secret);
  assert.equal(opened.name,'test.bin');assert.deepEqual(new Uint8Array(await opened.file.arrayBuffer()),data);
  await assert.rejects(decryptFile(sealed.file,'A'.repeat(43)));
+});
+
+test('B2 requires explicit activation and matching endpoint, selects before existing providers',()=>{
+ const env={FLASHDROP_B2_ENABLED:'true',B2_KEY_ID:'mock',B2_APPLICATION_KEY:'mock',B2_BUCKET:'private',B2_REGION:'us-east-005',B2_ENDPOINT:'https://s3.us-east-005.backblazeb2.com'};
+ assert.equal(configured(env).b2,true);assert.equal(configured({...env,B2_ENDPOINT:'https://example.com'}).b2,false);assert.equal(configured({...env,FLASHDROP_B2_ENABLED:'false'}).b2,false);
+ const enabled={b2:true,supabase:true,blob:true};assert.equal(CAPS.b2,10000000000);assert.equal(selectProvider(100000000,{b2:9900000000},enabled),'b2');assert.equal(selectProvider(100000001,{b2:9900000000},enabled),'supabase');assert.equal(providerOf({version:3,provider:'b2'}),'b2');
 });
