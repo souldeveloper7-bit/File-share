@@ -25,13 +25,15 @@ if(b.encrypted!==true)return res.status(400).json({error:'Use the updated encryp
 const settings=await d.collection('settings').findOne({_id:'global'});if(settings?.paused)return res.status(503).json({error:'Uploads are temporarily paused'});
 if(!Number.isInteger(b.size)||b.size<1||b.size>MAX)return res.status(400).json({error:'File must be between 1 byte and 100 MB'});
 let expiresAt;try{expiresAt=expiry(b.days)}catch(e){return res.status(400).json({error:e.message})}
+const available=configured();
+if(available.b2)available.b2=await storage.checkB2();
 const allocations=d.collection('settings'),owner=randomUUID(),stamp=new Date();
 let lock;
 try{lock=await allocations.findOneAndUpdate({_id:'storage-allocation',$or:[{leaseUntil:{$lte:stamp}},{leaseUntil:{$exists:false}}]},{$set:{owner,leaseUntil:new Date(Date.now()+30000)}},{upsert:true,returnDocument:'after'})}catch(e){if(e.code===11000)return res.status(503).json({error:'Storage allocation busy; try again'});throw e}
 if(lock?.owner!==owner)return res.status(503).json({error:'Storage allocation busy; try again'});
 try{
 const used=Object.fromEntries((await c.aggregate(usagePipeline()).toArray()).map(x=>[x._id,x.bytes]));
-const provider=selectProvider(b.size,used,configured());
+const provider=selectProvider(b.size,used,available);
 if(!provider)return res.status(507).json({error:'Connected storage capacity temporarily reached'});
 const code=String(randomInt(1000000)).padStart(6,'0'),token=randomBytes(32).toString('hex'),salt=randomUUID(),prefix='v3/'+randomUUID(),parts=Math.ceil(b.size/PART);
 try{await c.insertOne({_id:code,version:3,provider,encrypted:true,name:'Encrypted file.fdv5',size:b.size,expiresAt,createdAt:new Date(),prefix,parts,received:[],ready:false,uploadHash:digest(token),salt,passwordHash:p?hash(p,salt):null,downloads:0})}catch(e){if(e.code===11000)return res.status(409).json({error:'Retry transfer creation'});throw e}
