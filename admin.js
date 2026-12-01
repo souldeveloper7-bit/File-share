@@ -27,3 +27,5 @@ async function factorAction(id,action){const button=el(id);button.disabled=true;
 el('factorbegin').onclick=()=>factorAction('factorbegin','totpBegin');
 el('factorenable').onclick=()=>factorAction('factorenable','totpEnable');
 el('factordisable').onclick=()=>{if(confirm('Disable authenticator protection?'))factorAction('factordisable','totpDisable')};
+
+el('healthcheck').onclick=async()=>{const b=el('healthcheck');b.disabled=true;try{const j=await call({action:'health'});el('healthresults').replaceChildren(...j.checks.map(c=>{const p=document.createElement('p');p.textContent=c.id+': '+(!c.configured?'Disabled / not configured':c.healthy?'Read/write/delete verified':'Health check failed');return p}));status('Storage checks finished. Results are a point-in-time probe, not a quota guarantee.')}catch(e){status(e.message)}finally{b.disabled=false}};
