@@ -46,7 +46,7 @@ await c.updateOne({_id:t._id,ready:false},{$addToSet:{received:b.index}});return
 }
 const t=await c.findOne({_id:b.code,ready:true,expiresAt:{$gt:new Date()}});
 if(!t||!authorized(t,p))return res.status(404).json({error:'Invalid code, password or expired transfer'});
-if(action==='info'){return res.json({name:t.name,size:t.size??null,parts:t.parts??1,legacy:t.version!==3,expiresAt:t.expiresAt})}
+if(action==='info'){return res.json({name:t.name,size:t.size??null,parts:t.parts??1,legacy:!([3,4].includes(t.version)),provider:t.version===4?'drive':'blob',expiresAt:t.expiresAt})}
 if(action==='chunk'){
 if(t.version!==3||!Number.isInteger(b.index)||b.index<0||b.index>=t.parts)return res.status(400).json({error:'Invalid part'});
 const blob=await get(t.prefix+'/'+b.index,{access:'private'});if(!blob||blob.statusCode!==200)return res.status(404).json({error:'File unavailable'});
