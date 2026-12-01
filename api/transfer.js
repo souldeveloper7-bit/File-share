@@ -28,7 +28,7 @@ return res.status(201).json({code,expiresAt});
 }
 if(b.action==='download'){
 if(!validCode(b.code))return res.status(400).json({error:'Invalid code'});
-const t=await c.findOne({_id:b.code,ready:true,version:{$ne:3},expiresAt:{$gt:new Date()}});
+const t=await c.findOne({_id:b.code,ready:true,version:{$nin:[3,4]},expiresAt:{$gt:new Date()}});
 if(!t|| (t.passwordHash&&!timingSafeEqual(Buffer.from(t.passwordHash,'hex'),Buffer.from(hash(p,t.salt),'hex'))))return res.status(404).json({error:'Code or password invalid, or transfer expired'});
 const blob=await get(t.pathname,{access:'private'});if(!blob||blob.statusCode!==200)return res.status(404).json({error:'File unavailable'});
 res.setHeader('Content-Type','application/octet-stream');res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Content-Disposition','attachment; filename="'+t.name+'"');res.setHeader('X-Filename',t.name);
