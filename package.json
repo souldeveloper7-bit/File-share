@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test",
-    "start": "node api/transfer.js"
+    "build": "node --test"
   },
   "dependencies": {
     "@vercel/blob": "^2.0.0",
