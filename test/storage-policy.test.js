@@ -9,19 +9,19 @@ import {makeCode,parseCode} from '../lib/share-code.js';
 test('Blob capacity increased conservatively; disconnected providers not selected',()=>{
  const enabled=configured({BLOB_READ_WRITE_TOKEN:'mock'});
  assert.deepEqual(enabled,{blob:true,supabase:false,r2:false});
- assert.equal(CAPS.blob,800000000);
- assert.equal(selectProvider(100000000,{blob:700000000},enabled),'blob');
- assert.equal(selectProvider(100000001,{blob:700000000},enabled),null);
+ assert.equal(CAPS.blob,1000000000);
+ assert.equal(selectProvider(100000000,{blob:900000000},enabled),'blob');
+ assert.equal(selectProvider(100000001,{blob:900000000},enabled),null);
 });
 test('Enabled pools spill over without exceeding reserved capacity',()=>{
  const enabled={blob:true,supabase:true,r2:true};
- assert.equal(selectProvider(100000000,{supabase:750000000},enabled),'r2');
- assert.equal(selectProvider(100000000,{supabase:750000000,r2:8950000000},enabled),'blob');
- assert.equal(selectProvider(100000000,{supabase:750000000,r2:8950000000,blob:750000000},enabled),null);
+ assert.equal(selectProvider(100000000,{supabase:950000000},enabled),'r2');
+ assert.equal(selectProvider(100000000,{supabase:950000000,r2:8950000000},enabled),'blob');
+ assert.equal(selectProvider(100000000,{supabase:950000000,r2:8950000000,blob:950000000},enabled),null);
  assert.throws(()=>selectProvider(0,{},enabled));
 });
 test('External providers need explicit activation and complete credentials',()=>{
- const env={SUPABASE_URL:'https://example.supabase.co',SUPABASE_SERVICE_KEY:'mock',SUPABASE_BUCKET:'private',R2_ACCOUNT_ID:'mock',R2_ACCESS_KEY_ID:'mock',R2_SECRET_ACCESS_KEY:'mock',R2_BUCKET:'mock'};
+ const env={SUPABASE_URL:'https://example.supabase.co',SUPABASE_GATEWAY_TOKEN:'mock',SUPABASE_BUCKET:'flashdrop-private',R2_ACCOUNT_ID:'mock',R2_ACCESS_KEY_ID:'mock',R2_SECRET_ACCESS_KEY:'mock',R2_BUCKET:'mock'};
  assert.equal(configured(env).supabase,false);assert.equal(configured(env).r2,false);
  assert.equal(configured({...env,FLASHDROP_SUPABASE_ENABLED:'true'}).supabase,true);
  assert.equal(configured({...env,FLASHDROP_R2_ENABLED:'true',R2_BUCKET:''}).r2,false);
@@ -37,19 +37,19 @@ test('Supabase private chunk transport mock: write, read, delete and safe path',
  try{
  globalThis.fetch=async(url,opts)=>{
   calls.push({url,method:opts.method});
-  assert.equal(opts.headers.authorization,'Bearer mock-key');
+  assert.equal(opts.headers['x-flashdrop-token'],'mock-key');
   if(opts.method==='GET')return new Response(Uint8Array.of(1,2,3));
   if(opts.method==='DELETE')assert.deepEqual(JSON.parse(opts.body),{prefixes:[path]});
   return new Response(null,{status:200});
  };
- const storage=createStorage({SUPABASE_URL:'https://example.supabase.co',SUPABASE_SERVICE_KEY:'mock-key',SUPABASE_BUCKET:'private'});
+ const storage=createStorage({SUPABASE_URL:'https://example.supabase.co',SUPABASE_GATEWAY_TOKEN:'mock-key',SUPABASE_BUCKET:'flashdrop-private'});
  await storage.write('supabase',path,Buffer.from([1,2,3]));
  assert.deepEqual(await storage.read('supabase',path),Buffer.from([1,2,3]));
  await storage.remove('supabase',[path]);
- assert.ok(calls[1].url.includes('/object/authenticated/private/'));
- assert.equal(calls[2].url,'https://example.supabase.co/storage/v1/object/private');
+ assert.ok(calls[1].url.includes('/functions/v1/flashdrop-storage?path='));
+ assert.equal(calls[2].url,'https://example.supabase.co/functions/v1/flashdrop-storage');
  await assert.rejects(storage.write('supabase','../bad',Buffer.from([1])));
- await assert.rejects(createStorage({SUPABASE_URL:'https://other.example',SUPABASE_BUCKET:'private'}).read('supabase',path));
+ await assert.rejects(createStorage({SUPABASE_URL:'https://other.example',SUPABASE_BUCKET:'flashdrop-private'}).read('supabase',path));
  }finally{globalThis.fetch=original}
 });
 test('Single-code authenticated encryption round trip and incorrect key rejection',async()=>{
