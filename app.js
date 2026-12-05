@@ -3,8 +3,8 @@ import {createEncryptedSource,decryptTransport} from '/lib/stream-transfer.js';
 import {openPendingStore,putJob,putPart,listJobs,getPart,clearJob,enoughDeviceSpace} from '/lib/pending-store.js';
 import {bundleFiles} from '/lib/bundle.js';
 import {transferMatrix,drawShareCard,shareMessage} from '/lib/qr-share.js';
-const el=id=>document.getElementById(id);let MAX=100000000,uploadPath='/api/v3';
-async function refreshLimit(){try{const res=await fetch('/api/v3',{cache:'no-store',credentials:'same-origin'});if(!res.ok)throw Error();const j=await res.json();MAX=j.admin===true&&j.maxBytes===500000000?500000000:100000000;}catch{MAX=100000000}el('uploadlimit').textContent='Up to '+MAX/1000000+' MB total';el('limitmetric').textContent=MAX/1000000+' MB';el('rolelabel').textContent=MAX===500000000?'Admin upload mode':'Public upload mode · Admin sign-in unlocks 500 MB';return MAX;}
+const el=id=>document.getElementById(id);let adminMode=false,neverExpiry=false;let MAX=100000000,uploadPath='/api/v3';
+async function refreshLimit(){try{const res=await fetch('/api/v3',{cache:'no-store',credentials:'same-origin'});if(!res.ok)throw Error();const j=await res.json();if(!Number.isSafeInteger(j.maxBytes)||j.maxBytes<1000000||j.maxBytes>500000000)throw Error();MAX=j.maxBytes;adminMode=j.admin===true;}catch{MAX=0;adminMode=false}el('neverexpiry').hidden=!adminMode;if(!adminMode)neverExpiry=false;syncDays();el('uploadlimit').textContent='Up to '+MAX/1000000+' MB total';el('limitmetric').textContent=MAX/1000000+' MB';el('rolelabel').textContent=adminMode?'Admin upload mode':'Public upload mode';return MAX;}
 let selected=null,current=null,busy=false,qrFile=null,uploadJob=null,cancelRequested=false,activeDownload=false;const key='flashdrop.history.v2';
 const link=(code,secret)=>location.origin+(secret?'/?code='+encodeURIComponent(code)+'#key='+encodeURIComponent(secret):'/#code='+encodeURIComponent(code));
 const size=n=>n<1000?n+' B':n<1000000?(n/1000).toFixed(1)+' KB':(n/1000000).toFixed(2)+' MB';
@@ -21,7 +21,7 @@ el('usetext').onclick=()=>{if(busy||packing||uploadJob)return;const value=el('qu
 function select(f){if(busy||uploadJob)return;if(!f){selected=null;el('file').value='';el('selected').hidden=true;return}if(!f.size||f.size>MAX){select(null);status('result','Choose a non-empty file within the current upload limit.','error');return}selected=f;el('filename').textContent=f.name+' · '+size(f.size);el('selected').hidden=false;status('result','File ready')}
 el('drop').onclick=()=>el('file').click();el('file').onchange=()=>chooseFiles(el('file').files);el('remove').onclick=()=>select(null);
 for(const type of ['dragover','dragenter'])el('drop').addEventListener(type,e=>{e.preventDefault();el('drop').classList.add('drag')});for(const type of ['dragleave','drop'])el('drop').addEventListener(type,e=>{e.preventDefault();el('drop').classList.remove('drag');if(type==='drop')chooseFiles(e.dataTransfer.files)});
-const syncDays=()=>document.querySelectorAll('[data-days]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.days===el('days').value)));document.querySelectorAll('[data-days]').forEach(b=>b.onclick=()=>{el('days').value=b.dataset.days;syncDays()});el('days').oninput=syncDays;
+const syncDays=()=>document.querySelectorAll('[data-days]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.days===(neverExpiry?'never':el('days').value))));document.querySelectorAll('[data-days]').forEach(b=>b.onclick=()=>{neverExpiry=b.dataset.days==='never'&&adminMode;if(!neverExpiry)el('days').value=b.dataset.days;syncDays()});el('days').oninput=()=>{neverExpiry=false;syncDays()};
 document.querySelectorAll('[data-toggle]').forEach(b=>b.onclick=()=>{const i=el(b.dataset.toggle);i.type=i.type==='password'?'text':'password';b.textContent=i.type==='password'?'Show':'Hide'});
 
 function mode(receive){el('sendpanel').hidden=receive;el('receivepanel').hidden=!receive;el('sendtab').setAttribute('aria-selected',String(!receive));el('receivetab').setAttribute('aria-selected',String(receive))}
@@ -55,10 +55,10 @@ function syncUploadControls(){
 }
 function resetJob(){uploadJob=null;selected=null;el('file').value='';el('selected').hidden=true;cancelRequested=false}
 async function clearLocal(job){if(job?.db){try{await clearJob(job.db,job.id)}catch{}job.db.close()}}
-function showTransfer(j){current={code:j.code,expiresAt:j.expiresAt};el('outcode').textContent=j.code;el('expires').textContent='Expires '+new Date(j.expiresAt).toLocaleString();el('success').hidden=false;try{prepareQR()}catch{el('qrwrap').hidden=true;qrFile=null}status('result','Transfer created. Save your six-digit code or link; anyone with it can download.','success')}
+function showTransfer(j){current={code:j.code,expiresAt:j.expiresAt};el('outcode').textContent=j.code;el('expires').textContent=String(j.expiresAt).startsWith('9999-12-31')?'Never expires':'Expires '+new Date(j.expiresAt).toLocaleString();el('success').hidden=false;try{prepareQR()}catch{el('qrwrap').hidden=true;qrFile=null}status('result','Transfer created. Save your six-digit code or link; anyone with it can download.','success')}
 function storedJob(j,state){return {id:j.id,createdAt:j.createdAt,size:j.size,init:j.init,state}}
 async function createJob(file){
- const source=await createEncryptedSource(file),j={id:typeof crypto.randomUUID==='function'?crypto.randomUUID():token(),createdAt:Date.now(),source,size:source.size,secret:source.secret,token:token(),days:Number(el('days').value),stageIndex:0,next:0,staged:false,db:null};
+ const source=await createEncryptedSource(file),j={id:typeof crypto.randomUUID==='function'?crypto.randomUUID():token(),createdAt:Date.now(),source,size:source.size,secret:source.secret,token:token(),days:neverExpiry&&adminMode?'never':Number(el('days').value),stageIndex:0,next:0,staged:false,db:null};
  if(!el('directmode').checked&&await enoughDeviceSpace(j.size)){try{j.db=await openPendingStore()}catch{}}
  return j;
 }
