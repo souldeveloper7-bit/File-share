@@ -1,6 +1,6 @@
 import {readFactor,factorVersion,consumeFactor,newEnrollment,verifyEnrollment} from '../lib/admin-totp.js';
 import {purgeTransfer} from '../lib/purge-transfer.js';
-import {issueAdminSession,isAdmin,setAdminCookie} from '../lib/admin-session.js';
+import {issueAdminSession,isAdmin,setAdminCookie,configuredLimits,validLimits} from '../lib/admin-session.js';
 import {createDrive,driveConfigured} from '../lib/drive.js';
 const drive=createDrive();
 import {MongoClient} from 'mongodb';
@@ -90,8 +90,9 @@ const enabled=configured();
 const storagePools=Object.keys(CAPS).map(id=>({id,label:LABELS[id],enabled:enabled[id],limit:CAPS[id],reserved:used[id]||0,free:enabled[id]?Math.max(0,CAPS[id]-(used[id]||0)):null,files:providers.find(p=>p._id===id)?.files||0}));
 const blobReservation=used.blob||0;
 let quota=null,driveStatus='not configured';if(driveConfigured()){try{quota=await drive.quota();driveStatus=process.env.GOOGLE_DRIVE_ENABLED==='true'?'enabled':'authorized, disabled'}catch{driveStatus='authorization error'}}
-return res.json({providers,storagePools,quota,driveStatus,blobLimit:CAPS.blob,blobReservation,blobFree:Math.max(0,CAPS.blob-blobReservation),rows,total,stats:stats[0]||{total:0,active:0,expired:0,bytes:0,downloads:0},paused:!!settings?.paused,page,totpEnabled:!!factor?.enabled,recoveryRemaining:factor?.enabled?(factor.recoveryHashes||[]).length:0});
+return res.json({providers,storagePools,quota,driveStatus,blobLimit:CAPS.blob,blobReservation,blobFree:Math.max(0,CAPS.blob-blobReservation),rows,total,stats:stats[0]||{total:0,active:0,expired:0,bytes:0,downloads:0},paused:!!settings?.paused,...configuredLimits(settings),page,totpEnabled:!!factor?.enabled,recoveryRemaining:factor?.enabled?(factor.recoveryHashes||[]).length:0});
 }
+if(action==='uploadLimits'){const {publicUploadBytes,adminUploadBytes}=b;if(!validLimits(publicUploadBytes,adminUploadBytes))return res.status(400).json({error:'Use whole MB limits: 1 ≤ public ≤ admin ≤ 500'});await d.collection('settings').updateOne({_id:'global'},{$set:{publicUploadBytes,adminUploadBytes}},{upsert:true});return res.json({ok:true})}
 if(action==='pause'){if(typeof b.paused!=='boolean')return res.status(400).json({error:'Invalid setting'});await d.collection('settings').updateOne({_id:'global'},{$set:{paused:b.paused}},{upsert:true});return res.json({ok:true})}
 if(action==='delete'){
 if(typeof b.code!=='string'||!/^\d{6}$/.test(b.code))return res.status(400).json({error:'Invalid transfer'});
