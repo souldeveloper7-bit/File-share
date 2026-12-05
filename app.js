@@ -3,8 +3,8 @@ import {createEncryptedSource,decryptTransport,transferWindow,prefetchParts,uplo
 import {openPendingStore,putJob,putPart,listJobs,getPart,clearJob,enoughDeviceSpace} from '/lib/pending-store.js';
 import {bundleFiles} from '/lib/bundle.js';
 import {transferMatrix,drawShareCard,shareMessage} from '/lib/qr-share.js';
-const el=id=>document.getElementById(id);let adminMode=false,neverExpiry=false;let MAX=100000000,uploadPath='/api/v3';
-async function refreshLimit(){try{const res=await fetch('/api/v3',{cache:'no-store',credentials:'same-origin'});if(!res.ok)throw Error();const j=await res.json();if(!Number.isSafeInteger(j.maxBytes)||j.maxBytes<1000000||j.maxBytes>500000000)throw Error();MAX=j.maxBytes;adminMode=j.admin===true;}catch{MAX=0;adminMode=false}el('neverexpiry').hidden=!adminMode;if(!adminMode)neverExpiry=false;syncDays();el('uploadlimit').textContent='Up to '+MAX/1000000+' MB total';el('limitmetric').textContent=MAX/1000000+' MB';el('rolelabel').textContent=adminMode?'Admin upload mode':'Public upload mode';return MAX;}
+const el=id=>document.getElementById(id);let adminMode=false,neverExpiry=false;let binaryParts=false;let MAX=100000000,uploadPath='/api/v3';
+async function refreshLimit(){try{const res=await fetch('/api/v3',{cache:'no-store',credentials:'same-origin'});if(!res.ok)throw Error();const j=await res.json();if(!Number.isSafeInteger(j.maxBytes)||j.maxBytes<1000000||j.maxBytes>500000000)throw Error();MAX=j.maxBytes;adminMode=j.admin===true;binaryParts=j.binaryParts===true;}catch{MAX=0;adminMode=false;binaryParts=false}el('neverexpiry').hidden=!adminMode;if(!adminMode)neverExpiry=false;syncDays();el('uploadlimit').textContent='Up to '+MAX/1000000+' MB total';el('limitmetric').textContent=MAX/1000000+' MB';el('rolelabel').textContent=adminMode?'Admin upload mode':'Public upload mode';return MAX;}
 let selected=null,current=null,busy=false,qrFile=null,uploadJob=null,cancelRequested=false,activeDownload=false;const key='flashdrop.history.v2';
 const link=(code,secret)=>location.origin+(secret?'/?code='+encodeURIComponent(code)+'#key='+encodeURIComponent(secret):'/#code='+encodeURIComponent(code));
 const size=n=>n<1000?n+' B':n<1000000?(n/1000).toFixed(1)+' KB':(n/1000000).toFixed(2)+' MB';
@@ -29,6 +29,24 @@ el('sendtab').onclick=()=>mode(false);el('receivetab').onclick=()=>mode(true);
 try{const incoming=linkCode(location.href);if(incoming){el('code').value=incoming;history.replaceState(null,'',location.pathname);mode(true);}}catch{status('status','Invalid share link','error')}
 async function request(body,path='/api/v3'){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(60000)});if(!r.ok){let m;try{m=(await r.json()).error}catch{}const e=Error(m||'Request failed ('+r.status+')');e.status=r.status;e.retryAfter=Number(r.headers.get('Retry-After'))||60;throw e}return r}
 const networkWindow=()=>transferWindow({saveData:navigator.connection?.saveData,effectiveType:navigator.connection?.effectiveType,deviceMemory:navigator.deviceMemory,hardwareConcurrency:navigator.hardwareConcurrency});
+// XHR exposes actual in-flight byte progress, including before a chunk is acknowledged.
+function transferXHR(path,body,headers,onProgress,upload=false){
+ return new Promise((resolve,reject)=>{
+  const x=new XMLHttpRequest();x.open('POST',path);x.timeout=60000;x.responseType='arraybuffer';
+  for(const [k,v] of Object.entries(headers))x.setRequestHeader(k,v);
+  (upload?x.upload:x).onprogress=e=>onProgress(e.loaded);
+  x.onload=()=>{if(x.status>=200&&x.status<300)return resolve(x.response);let msg;try{msg=JSON.parse(new TextDecoder().decode(x.response)).error}catch{}const e=Error(msg||'Request failed ('+x.status+')');e.status=x.status;e.retryAfter=Number(x.getResponseHeader('Retry-After'))||60;reject(e)};
+  x.onerror=()=>reject(Error('Network interrupted'));x.ontimeout=()=>reject(Error('Transfer timed out'));x.onabort=()=>reject(Error('Transfer interrupted'));x.send(body);
+ });
+}
+function liveMeter(id,total,initial=0){
+ const node=el(id),inflight=new Map();let done=initial,last=initial,lastAt=performance.now(),speed=0;const started=lastAt;
+ const draw=()=>{const now=performance.now(),n=Math.min(total,done+[...inflight.values()].reduce((a,b)=>a+b,0)),dt=(now-lastAt)/1000;if(dt>=.25){const instant=Math.max(0,(n-last)/dt);speed=speed*.55+instant*.45;last=n;lastAt=now}
+ const eta=speed>1?Math.ceil((total-n)/speed):null;
+ node.textContent=size(n)+' / '+size(total)+' · '+(100*n/total).toFixed(1)+'% | '+(speed*8/1000000).toFixed(2)+' Mbps · '+size(speed)+'/s | ETA '+(eta===null?'—':eta+'s')+' · '+Math.floor((now-started)/1000)+'s elapsed';};
+ node.hidden=false;draw();const timer=setInterval(draw,350);
+ return {set(i,n,max){inflight.set(i,Math.min(max,Math.max(0,n)));draw()},clear(i){inflight.delete(i)},ack(i,n){inflight.delete(i);done+=n;draw()},close(){clearInterval(timer);draw();node.hidden=true}};
+}
 let paused=false;
 const pauseButton=document.createElement('button');pauseButton.type='button';pauseButton.textContent='Pause transfer';pauseButton.hidden=true;el('progress').after(pauseButton);
 pauseButton.onclick=()=>{paused=!paused;pauseButton.textContent=paused?'Resume transfer':'Pause transfer'};
@@ -95,14 +113,22 @@ async function sendJob(j){
  const received=new Set(info.received),partSize=j.init.partSize;
  let sent=[...received].reduce((n,i)=>n+Math.min(partSize,j.size-i*partSize),0),startSent=sent;const started=performance.now();
  const progress=n=>{sent+=n;const speed=(sent-startSent)/Math.max(.1,(performance.now()-started)/1000);el('progress').value=Math.round((j.staged?20:0)+(j.staged?80:100)*sent/j.size);status('result',size(sent)+' / '+size(j.size)+' · '+size(speed)+'/s · ~'+Math.ceil((j.size-sent)/Math.max(1,speed))+' s left')};
- const send=async(index,blob)=>{if(!blob)throw Error('Temporary encrypted part missing; cancel and restart');await request({action:'part',code:j.init.code,token:j.init.token,index,data:await encode(blob)})};
+ const meter=liveMeter('uplive',j.size,sent);
+ const send=async(index,blob)=>{if(!blob)throw Error('Temporary encrypted part missing; cancel and restart');try{
+ if(binaryParts){await transferXHR('/api/v3',blob,{'Content-Type':'application/octet-stream','X-FD-Code':j.init.code,'X-FD-Token':j.init.token,'X-FD-Index':String(index)},n=>meter.set(index,n,blob.size),true)}
+ else{const encoded=await encode(blob),body=JSON.stringify({action:'part',code:j.init.code,token:j.init.token,index,data:encoded});await transferXHR('/api/v3',body,{'Content-Type':'application/json'},n=>meter.set(index,n*blob.size/body.length,blob.size),true)}
+ }catch(e){meter.clear(index);throw e}
+ meter.ack(index,blob.size);
+ };
+ try{
  if(j.staged){
   const missing=Array.from({length:j.init.parts},(_,i)=>i).filter(i=>!received.has(i));
   await parallelParts(missing.length,networkWindow(),async i=>send(missing[i],await getPart(j.db,j.id,missing[i])),(_,i)=>progress(Math.min(partSize,j.size-missing[i]*partSize)),true,stopped);
  }else{
   await uploadWindow({job:j,received,window:networkWindow(),readPart:i=>j.source.read(Math.min(partSize,j.size-i*partSize)),sendPart:(i,blob)=>retryPart(()=>send(i,blob),i,true,stopped,true),onAck:i=>progress(Math.min(partSize,j.size-i*partSize)),beforeRead:async()=>{assertRunning(stopped);while(paused)await wait(250,stopped)}});
  }
- assertRunning(stopped);return retryPart(async()=> (await request({action:'finish',code:j.init.code,token:j.init.token})).json(),0,true,stopped,true);
+ assertRunning(stopped);return await retryPart(async()=> (await request({action:'finish',code:j.init.code,token:j.init.token})).json(),0,true,stopped,true);
+ }finally{meter.close()}
 }
 el('send').onsubmit=async e=>{
  e.preventDefault();if(busy||packing||uploadJob?.needsRestart)return;if(!selected&&!uploadJob){status('result','Choose a file first.','error');return}
@@ -157,10 +183,13 @@ el('receive').onsubmit=async e=>{
   else{
    const route=info.provider==='drive'?'/api/v4':'/api/v3',partSize=info.provider==='drive'?3*1024*1024:2500000;
    let total=0;const started=performance.now();
-   const fetchPart=async i=>{const r=await request({action:'chunk',code,password,grant,index:i},route),data=await r.arrayBuffer();total+=data.byteLength;el('downprogress').value=Math.round(total/info.size*100);status('status',size(total)+' / '+size(info.size)+' · '+size(total/Math.max(.1,(performance.now()-started)/1000))+'/s');return data};
+   const meter=liveMeter('downlive',info.size);
+   const fetchPart=async i=>{let data;try{data=await transferXHR(route,JSON.stringify({action:'chunk',code,password,grant,index:i}),{'Content-Type':'application/json'},n=>meter.set(i,n,Math.min(partSize,info.size-i*partSize)))}catch(e){meter.clear(i);throw e}meter.ack(i,data.byteLength);total+=data.byteLength;el('downprogress').value=Math.round(total/info.size*100);status('status',size(total)+' / '+size(info.size)+' · '+size(total/Math.max(.1,(performance.now()-started)/1000))+'/s');return data};
+   try{
    if(info.encrypted){const reader=prefetchParts(info.parts,networkWindow(),i=>retryPart(fetchPart,i));try{const opened=await decryptTransport({size:info.size,parts:info.parts,partSize,secret,sink,getPart:i=>reader.read(i)});file=opened.file;name=opened.name}finally{await reader.close()}}
    else{const parts=[];await parallelParts(info.parts,3,async i=>{parts[i]=await fetchPart(i)},()=>{});if(total!==info.size)throw Error('File incomplete. Try again.');file=new Blob(parts,{type:'application/octet-stream'})}
    await request({action:'complete',code,password,grant},route).catch(()=>{})
+   }finally{meter.close()}
   }
   if(sink){if(file)await sink.write(file);await sink.close();sink=null;status('status','File saved successfully.','success')}
   else{const u=URL.createObjectURL(file),a=document.createElement('a');a.href=u;a.download=name||'file';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),60000);status('status',info.encrypted?'Decrypted file ready.':'Legacy download ready.','success')}
