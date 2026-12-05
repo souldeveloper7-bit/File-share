@@ -7,44 +7,43 @@ permissions:
 jobs:
   benchmark:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: d2b9da422687aefc4e4dd2398f3ca22ff386cb25
+          ref: 2f98fd832b33cde9e959093a3463bb9c7422a9c4
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Benchmark V8 binary transport
+      - name: 100 MB encrypted production speed stability
         run: |
           node --input-type=module <<'NODE'
           import {randomBytes,createHash} from 'node:crypto';
           import {createEncryptedSource,decryptTransport,uploadWindow,prefetchParts} from './lib/stream-transfer.js';
           import {performance} from 'node:perf_hooks';
-          const base='https://flashdrop-pro.vercel.app/api/v3';
-          const elapsed=t=>Math.round(performance.now()-t);
-          const digest=b=>createHash('sha256').update(b).digest('hex');
-          async function post(body){const r=await fetch(base,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(60000)});if(!r.ok)throw Error(body.action+' HTTP '+r.status);return r}
-          for(let i=0;i<3;i++){const t=performance.now();const r=await fetch(base,{cache:'no-store',signal:AbortSignal.timeout(15000)});await r.text();console.log('API_SAMPLE_MS',elapsed(t),'HTTP',r.status);}
-          const bytes=randomBytes(5000000);let t=performance.now();
-          const sealed=await createEncryptedSource(new File([bytes],'flashdrop-turbo-benchmark.bin'));
-          console.log('ENCRYPT_MS',elapsed(t));
-          const payloadSize=sealed.size;
-          let a,finished=false;
+          const base='https://flashdrop-pro.vercel.app/api/v3', elapsed=t=>Math.round(performance.now()-t);
+          const digest=b=>createHash('sha256').update(b).digest('hex'), delay=ms=>new Promise(r=>setTimeout(r,ms));
+          async function req(body,headers){const r=await fetch(base,{method:'POST',headers:headers??{'Content-Type':'application/json'},body:headers?body:JSON.stringify(body),signal:AbortSignal.timeout(60000)});if(!r.ok){const e=Error('HTTP '+r.status);e.status=r.status;e.retry=Number(r.headers.get('Retry-After'))||2;throw e}return r}
+          async function retry(fn){for(let n=0;;n++){try{return await fn()}catch(e){if(n===3||e.status>=400&&e.status<500&&![409,429].includes(e.status))throw e;console.log('RETRY',e.status||'NETWORK');await delay(e.status===429?Math.min(65,e.retry+1)*1000:1000*2**n)}}}
+          for(let i=0;i<3;i++){let t=performance.now();const r=await fetch(base,{cache:'no-store',signal:AbortSignal.timeout(15000)});await r.text();console.log('API_MS',elapsed(t),r.status)}
+          const bytes=randomBytes(100000000),source=await createEncryptedSource(new File([bytes],'flashdrop-synthetic-100mb.bin'));let a,finished=false,bin=0,fallback=0;
+          const up=[],down=[];
+          function summary(name,samples,ms){const x=samples.filter(s=>s.bytes>1000000).map(s=>s.ms).sort((a,b)=>a-b);console.log(name+'_SUMMARY',JSON.stringify({totalMs:ms,mbps:100000000*8/ms/1000,chunks:samples.length,minMs:x[0],medianMs:x[Math.floor(x.length/2)],p90Ms:x[Math.floor(x.length*.9)],maxMs:x.at(-1)}))}
           try{
-            t=performance.now();a=await (await post({action:'init',encrypted:true,size:payloadSize,days:1,keyMode:'short',fileKey:sealed.secret,uploadToken:randomBytes(32).toString('hex')})).json();
-            console.log('INIT_MS',elapsed(t),'PROVIDER',a.provider);
-            t=performance.now();
-            await uploadWindow({job:{next:0,init:a},received:new Set(),window:4,readPart:i=>sealed.read(Math.min(a.partSize,payloadSize-i*a.partSize)),sendPart:async(i,blob)=>{const r=await fetch(base,{method:'POST',headers:{'Content-Type':'application/octet-stream','X-FD-Code':a.code,'X-FD-Token':a.token,'X-FD-Index':String(i)},body:blob,signal:AbortSignal.timeout(60000)});if(!r.ok)throw Error('Binary upload HTTP '+r.status);await r.json()}});
-            console.log('UPLOAD_MS',elapsed(t),'BYTES',bytes.length);
-            t=performance.now();await (await post({action:'finish',code:a.code,token:a.token})).json();finished=true;console.log('FINISH_MS',elapsed(t));
-            t=performance.now();const info=await (await post({action:'info',code:a.code})).json();console.log('INFO_MS',elapsed(t));
-            t=performance.now();const reader=prefetchParts(info.parts,4,async i=>await (await post({action:'chunk',code:a.code,grant:info.grant,index:i})).arrayBuffer());let opened;try{opened=await decryptTransport({size:info.size,parts:info.parts,partSize:a.partSize,secret:info.fileKey,getPart:i=>reader.read(i)})}finally{await reader.close()}
-            const actual=Buffer.from(await opened.file.arrayBuffer());console.log('DOWNLOAD_AND_DECRYPT_MS',elapsed(t),'BYTES',bytes.length);
-            t=performance.now();
-            console.log('DECRYPT_MS',elapsed(t),'INTEGRITY',digest(actual)===digest(bytes)?'PASS':'FAIL');
-            if(digest(actual)!==digest(bytes))throw Error('Integrity mismatch');
-            console.log('Synthetic test transfer expires in 1 day.');
-          }finally{if(a&&!finished){try{await post({action:'cancel',code:a.code,token:a.token});console.log('Incomplete test cancelled')}catch{console.log('Incomplete test cleanup pending')}}}
+            let t=performance.now();a=await retry(async()=>await (await req({action:'init',encrypted:true,size:source.size,days:1,keyMode:'short',fileKey:source.secret,uploadToken:randomBytes(32).toString('hex')})).json());console.log('INIT_MS',elapsed(t),'PROVIDER',a.provider,'PARTS',a.parts);
+            t=performance.now();let transferred=0;
+            await uploadWindow({job:{next:0,init:a},received:new Set(),window:4,readPart:i=>source.read(Math.min(a.partSize,source.size-i*a.partSize)),sendPart:async(i,blob)=>{
+              const start=performance.now();await retry(async()=>{let done=false;try{await (await req(blob,{'Content-Type':'application/octet-stream','X-FD-Code':a.code,'X-FD-Token':a.token,'X-FD-Index':String(i)})).json();done=true;bin++}catch(e){if(e.status&&![400,413,415,500,502,503,504].includes(e.status))throw e;console.log('BINARY_FALLBACK',i,e.status||'NETWORK')}
+              if(!done){await (await req({action:'part',code:a.code,token:a.token,index:i,data:Buffer.from(await blob.arrayBuffer()).toString('base64')})).json();fallback++}});
+              up.push({ms:elapsed(start),bytes:blob.size});transferred+=blob.size;console.log('UP_CHUNK',i,elapsed(start),blob.size,'TOTAL',transferred,'ELAPSED',elapsed(t));
+            }});
+            summary('UPLOAD',up,elapsed(t));console.log('TRANSPORT',JSON.stringify({binary:bin,fallback}));
+            t=performance.now();await retry(async()=>await (await req({action:'finish',code:a.code,token:a.token})).json());finished=true;console.log('FINISH_MS',elapsed(t));
+            t=performance.now();const info=await (await req({action:'info',code:a.code})).json();console.log('INFO_MS',elapsed(t));
+            t=performance.now();transferred=0;const reader=prefetchParts(info.parts,4,async i=>{const start=performance.now();const data=await retry(async()=>await (await req({action:'chunk',code:a.code,grant:info.grant,index:i})).arrayBuffer());down.push({ms:elapsed(start),bytes:data.byteLength});transferred+=data.byteLength;console.log('DOWN_CHUNK',i,elapsed(start),data.byteLength,'TOTAL',transferred,'ELAPSED',elapsed(t));return data});
+            const hash=createHash('sha256');try{await decryptTransport({size:info.size,parts:info.parts,partSize:a.partSize,secret:info.fileKey,getPart:i=>reader.read(i),sink:{write:async b=>{hash.update(b)}}})}finally{await reader.close()}
+            summary('DOWNLOAD',down,elapsed(t));const ok=hash.digest('hex')===digest(bytes);console.log('INTEGRITY',ok?'PASS':'FAIL');if(!ok)throw Error('Integrity mismatch');
+            console.log('Synthetic test expires in one day.');
+          }finally{if(a&&!finished){try{await req({action:'cancel',code:a.code,token:a.token});console.log('CANCELLED_INCOMPLETE')}catch{console.log('CLEANUP_PENDING')}}}
           NODE
