@@ -1,13 +1,13 @@
 import {purgeTransfer} from '../lib/purge-transfer.js';
 import {readFactor,factorVersion} from '../lib/admin-totp.js';
 import {keyConfigured,validFileKey,wrapFileKey,unwrapFileKey,accessGrant,validGrant} from '../lib/key-vault.js';
-import {uploadLimit,validUploadSize,ADMIN_LIMIT} from '../lib/admin-session.js';
+import {isAdmin,validUploadSize,configuredLimits} from '../lib/admin-session.js';
 import {MongoClient} from 'mongodb';
 import {createStorage} from '../lib/storage-router.js';
 import {CAPS,configured,providerOf,selectProvider,usagePipeline} from '../lib/storage-policy.js';
 const storage=createStorage();
 import {randomInt,randomBytes,randomUUID,createHash,scryptSync,timingSafeEqual} from 'node:crypto';
-import {validCode,expiry,safeName} from '../lib/validation.js';
+import {validCode,transferExpiry,safeName} from '../lib/validation.js';
 const PART=2500000,IDLE_MS=2*3600000,WRITE_LEASE_MS=120000;
 const validToken=t=>typeof t==='string'&&/^[a-f0-9]{64}$/.test(t);
 const uploadExpiry=()=>new Date(Date.now()+IDLE_MS);
@@ -15,12 +15,12 @@ const activeUpload=(code,token,now=new Date())=>({_id:code,version:3,ready:false
 const allocationReply=(t,token)=>({code:t._id,token,parts:t.parts,partSize:PART,expiresAt:t.expiresAt,provider:providerOf(t),shortCode:t.keyMode==='short',ready:t.ready===true});
 let conn;
 async function db(){conn ||= new MongoClient(process.env.MONGODB_URI,{serverSelectionTimeoutMS:8000}).connect().catch(e=>{conn=null;throw e});return (await conn).db('flashdrop')}
-async function roleLimit(req,d){if(!String(req.headers?.cookie||'').includes('fd_admin_v2='))return 100000000;try{return uploadLimit(req,process.env.ADMIN_PASSWORD,factorVersion(await readFactor(d||await db())))}catch{return 100000000}}
+async function roleLimit(req,d,settings){d ||= await db();settings ||= await d.collection('settings').findOne({_id:'global'});const limits=configuredLimits(settings);const admin=String(req.headers?.cookie||'').includes('fd_admin_v2=')&&isAdmin(req,process.env.ADMIN_PASSWORD,Date.now(),factorVersion(await readFactor(d)));return {admin,maxBytes:admin?limits.adminUploadBytes:limits.publicUploadBytes};}
 const digest=s=>createHash('sha256').update(s).digest('hex');
 const hash=(p,s)=>scryptSync(p,s,32).toString('hex');
 const authorized=(t,p)=>!t.passwordHash||timingSafeEqual(Buffer.from(t.passwordHash,'hex'),Buffer.from(hash(p,t.salt),'hex'));
 export default async function handler(req,res){
-res.setHeader('Cache-Control','no-store');if(req.method==='GET'){const maxBytes=await roleLimit(req);return res.json({maxBytes,admin:maxBytes===ADMIN_LIMIT,shortCodeEnabled:keyConfigured()})}if(req.method!=='POST')return res.status(405).json({error:'Method not allowed'});if(req.headers['sec-fetch-site']==='cross-site')return res.status(403).json({error:'Forbidden'});
+res.setHeader('Cache-Control','no-store');if(req.method==='GET'){try{return res.json({...await roleLimit(req),shortCodeEnabled:keyConfigured()})}catch{return res.status(503).json({error:'Upload settings unavailable'})}}if(req.method!=='POST')return res.status(405).json({error:'Method not allowed'});if(req.headers['sec-fetch-site']==='cross-site')return res.status(403).json({error:'Forbidden'});
 try{
 const b=req.body||{},p=b.password??'',action=b.action;
 if(typeof p!=='string'||p.length>128)return res.status(400).json({error:'Invalid password'});
@@ -36,8 +36,8 @@ if(!short&&b.fileKey!==undefined)return res.status(400).json({error:'Invalid key
 if(p)return res.status(400).json({error:'New transfers use a secure download code only'});
 if(b.encrypted!==true)return res.status(400).json({error:'Use the updated encrypted upload page'});
 const settings=await d.collection('settings').findOne({_id:'global'});if(settings?.paused)return res.status(503).json({error:'Uploads are temporarily paused'});
-const maxBytes=await roleLimit(req,d);if(!validUploadSize(b.size,maxBytes))return res.status(400).json({error:'Upload limit is '+(maxBytes/1000000)+' MB. Admin sign-in is required for larger transfers.'});
-let expiresAt;try{expiresAt=expiry(b.days)}catch(e){return res.status(400).json({error:e.message})}
+const {maxBytes,admin}=await roleLimit(req,d,settings);if(!validUploadSize(b.size,maxBytes))return res.status(400).json({error:'Upload limit is '+(maxBytes/1000000)+' MB. Admin sign-in is required for larger transfers.'});
+let expiresAt;try{expiresAt=transferExpiry(b.days,admin)}catch(e){return res.status(400).json({error:e.message})}
 const available=configured();
 const health=await Promise.all(Object.keys(available).filter(p=>available[p]).map(async p=>[p,await storage.checkProvider(p)]));
 for(const [p,healthy] of health)available[p]=healthy;
