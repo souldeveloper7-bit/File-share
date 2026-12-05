@@ -1,3 +1,4 @@
+import {configuredLimits,validUploadSize} from '../lib/admin-session.js';
 import {MongoClient} from 'mongodb';
 import {randomBytes,randomInt,randomUUID,createHash,scryptSync,timingSafeEqual} from 'node:crypto';
 import {createDrive,driveConfigured,MAX_DRIVE_BYTES,DRIVE_PART_BYTES,partBounds} from '../lib/drive.js';
@@ -25,7 +26,7 @@ export default async function handler(req,res){
 if(b.encrypted!==true)return res.status(400).json({error:'Use the updated encrypted upload page'});
  const settings=await db.collection('settings').findOne({_id:'global'});
  if(settings?.paused)return res.status(503).json({error:'Uploads paused'});
- let expiresAt;try{if(b.size>100020000)throw Error('100 MB file limit');partBounds(b.size,0);expiresAt=expiry(b.days)}catch(e){return res.status(400).json({error:e.message})}
+ let expiresAt;try{if(!validUploadSize(b.size,Math.min(100000000,configuredLimits(settings).publicUploadBytes)))throw Error('Upload limit exceeded');partBounds(b.size,0);expiresAt=expiry(b.days)}catch(e){return res.status(400).json({error:e.message})}
  const quota=await drive.quota();
  if(quota.remaining===null)return res.status(503).json({error:'Free quota could not be verified'});
  // Leave 1 GB for the account owner and reserve pending transfers.
