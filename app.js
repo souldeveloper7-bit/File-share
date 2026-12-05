@@ -1,5 +1,5 @@
 import {parseCode,linkCode} from '/lib/share-code.js';
-import {createEncryptedSource,decryptTransport} from '/lib/stream-transfer.js';
+import {createEncryptedSource,decryptTransport,transferWindow,prefetchParts,uploadWindow} from '/lib/stream-transfer.js';
 import {openPendingStore,putJob,putPart,listJobs,getPart,clearJob,enoughDeviceSpace} from '/lib/pending-store.js';
 import {bundleFiles} from '/lib/bundle.js';
 import {transferMatrix,drawShareCard,shareMessage} from '/lib/qr-share.js';
@@ -28,6 +28,7 @@ function mode(receive){el('sendpanel').hidden=receive;el('receivepanel').hidden=
 el('sendtab').onclick=()=>mode(false);el('receivetab').onclick=()=>mode(true);
 try{const incoming=linkCode(location.href);if(incoming){el('code').value=incoming;history.replaceState(null,'',location.pathname);mode(true);}}catch{status('status','Invalid share link','error')}
 async function request(body,path='/api/v3'){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(60000)});if(!r.ok){let m;try{m=(await r.json()).error}catch{}const e=Error(m||'Request failed ('+r.status+')');e.status=r.status;e.retryAfter=Number(r.headers.get('Retry-After'))||60;throw e}return r}
+const networkWindow=()=>transferWindow({saveData:navigator.connection?.saveData,effectiveType:navigator.connection?.effectiveType,deviceMemory:navigator.deviceMemory,hardwareConcurrency:navigator.hardwareConcurrency});
 let paused=false;
 const pauseButton=document.createElement('button');pauseButton.type='button';pauseButton.textContent='Pause transfer';pauseButton.hidden=true;el('progress').after(pauseButton);
 pauseButton.onclick=()=>{paused=!paused;pauseButton.textContent=paused?'Resume transfer':'Pause transfer'};
@@ -97,14 +98,9 @@ async function sendJob(j){
  const send=async(index,blob)=>{if(!blob)throw Error('Temporary encrypted part missing; cancel and restart');await request({action:'part',code:j.init.code,token:j.init.token,index,data:await encode(blob)})};
  if(j.staged){
   const missing=Array.from({length:j.init.parts},(_,i)=>i).filter(i=>!received.has(i));
-  await parallelParts(missing.length,navigator.connection?.saveData?1:3,async i=>send(missing[i],await getPart(j.db,j.id,missing[i])),(_,i)=>progress(Math.min(partSize,j.size-missing[i]*partSize)),true,stopped);
+  await parallelParts(missing.length,networkWindow(),async i=>send(missing[i],await getPart(j.db,j.id,missing[i])),(_,i)=>progress(Math.min(partSize,j.size-missing[i]*partSize)),true,stopped);
  }else{
-  for(let i=0;i<j.next;i++)if(!received.has(i))throw Error('An acknowledged part is missing; cancel and restart this upload.');
-  while(j.next<j.init.parts){assertRunning(stopped);while(paused)await wait(250,stopped);const i=j.next,n=Math.min(partSize,j.size-i*partSize);
-   if(!j.pending)j.pending=await j.source.read(n);
-   if(!received.has(i)){await retryPart(()=>send(i,j.pending),i,true,stopped,true);progress(n)}
-   j.pending=null;j.next++;
-  }
+  await uploadWindow({job:j,received,window:networkWindow(),readPart:i=>j.source.read(Math.min(partSize,j.size-i*partSize)),sendPart:(i,blob)=>retryPart(()=>send(i,blob),i,true,stopped,true),onAck:i=>progress(Math.min(partSize,j.size-i*partSize)),beforeRead:async()=>{assertRunning(stopped);while(paused)await wait(250,stopped)}});
  }
  assertRunning(stopped);return retryPart(async()=> (await request({action:'finish',code:j.init.code,token:j.init.token})).json(),0,true,stopped,true);
 }
@@ -162,7 +158,7 @@ el('receive').onsubmit=async e=>{
    const route=info.provider==='drive'?'/api/v4':'/api/v3',partSize=info.provider==='drive'?3*1024*1024:2500000;
    let total=0;const started=performance.now();
    const fetchPart=async i=>{const r=await request({action:'chunk',code,password,grant,index:i},route),data=await r.arrayBuffer();total+=data.byteLength;el('downprogress').value=Math.round(total/info.size*100);status('status',size(total)+' / '+size(info.size)+' · '+size(total/Math.max(.1,(performance.now()-started)/1000))+'/s');return data};
-   if(info.encrypted){const opened=await decryptTransport({size:info.size,parts:info.parts,partSize,secret,sink,getPart:i=>retryPart(fetchPart,i)});file=opened.file;name=opened.name}
+   if(info.encrypted){const reader=prefetchParts(info.parts,networkWindow(),i=>retryPart(fetchPart,i));try{const opened=await decryptTransport({size:info.size,parts:info.parts,partSize,secret,sink,getPart:i=>reader.read(i)});file=opened.file;name=opened.name}finally{await reader.close()}}
    else{const parts=[];await parallelParts(info.parts,3,async i=>{parts[i]=await fetchPart(i)},()=>{});if(total!==info.size)throw Error('File incomplete. Try again.');file=new Blob(parts,{type:'application/octet-stream'})}
    await request({action:'complete',code,password,grant},route).catch(()=>{})
   }
