@@ -8,7 +8,7 @@ import {encryptFile,decryptFile} from '../lib/encrypted-file.js';
 import {makeCode,parseCode} from '../lib/share-code.js';
 test('Blob capacity increased conservatively; disconnected providers not selected',()=>{
  const enabled=configured({BLOB_READ_WRITE_TOKEN:'mock'});
- assert.deepEqual(enabled,{blob:true,supabase:false,r2:false,b2:false});
+ assert.deepEqual(enabled,{blob:true,supabase:false,r2:false,b2:false,box:false});
  assert.equal(CAPS.blob,1000000000);
  assert.equal(selectProvider(100000000,{blob:900000000},enabled),'blob');
  assert.equal(selectProvider(100000001,{blob:900000000},enabled),null);
@@ -66,3 +66,5 @@ test('B2 requires explicit activation and matching endpoint, selects before exis
  assert.equal(configured(env).b2,true);assert.equal(configured({...env,B2_ENDPOINT:'https://example.com'}).b2,false);assert.equal(configured({...env,FLASHDROP_B2_ENABLED:'false'}).b2,false);
  const enabled={b2:true,supabase:true,blob:true};assert.equal(CAPS.b2,10000000000);assert.equal(selectProvider(100000000,{b2:9900000000},enabled),'b2');assert.equal(selectProvider(100000001,{b2:9900000000},enabled),'supabase');assert.equal(providerOf({version:3,provider:'b2'}),'b2');
 });
+
+test('Box is opt-in and preserves existing provider ordering',()=>{const env={BOX_CLIENT_ID:'mock',BOX_CLIENT_SECRET:'mock',BOX_FOLDER_ID:'123',BOX_USER_ID:'456',FLASHDROP_KEY_WRAP_V1:'a'.repeat(64)};assert.equal(configured(env).box,false);assert.equal(configured({...env,FLASHDROP_BOX_ENABLED:'true'}).box,true);assert.equal(selectProvider(100,{},{blob:true,box:true}),'blob');assert.equal(selectProvider(100,{blob:CAPS.blob},{blob:true,box:true}),'box');assert.equal(selectProvider(101,{box:CAPS.box-100},{box:true}),null)});
