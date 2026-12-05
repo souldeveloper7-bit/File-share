@@ -38,7 +38,7 @@ if(b.encrypted!==true)return res.status(400).json({error:'Use the updated encryp
 const settings=await d.collection('settings').findOne({_id:'global'});if(settings?.paused)return res.status(503).json({error:'Uploads are temporarily paused'});
 const {maxBytes,admin}=await roleLimit(req,d,settings);if(!validUploadSize(b.size,maxBytes))return res.status(400).json({error:'Upload limit is '+(maxBytes/1000000)+' MB. Admin sign-in is required for larger transfers.'});
 let expiresAt;try{expiresAt=transferExpiry(b.days,admin)}catch(e){return res.status(400).json({error:e.message})}
-const available=configured();
+const available=configured(process.env,settings);
 const health=await Promise.all(Object.keys(available).filter(p=>available[p]).map(async p=>[p,await storage.checkProvider(p)]));
 for(const [p,healthy] of health)available[p]=healthy;
 if(!Object.values(available).some(Boolean))return res.status(503).json({error:'No healthy storage provider is available'});
