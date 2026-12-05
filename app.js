@@ -115,8 +115,9 @@ async function sendJob(j){
  const progress=n=>{sent+=n;const speed=(sent-startSent)/Math.max(.1,(performance.now()-started)/1000);el('progress').value=Math.round((j.staged?20:0)+(j.staged?80:100)*sent/j.size);status('result',size(sent)+' / '+size(j.size)+' · '+size(speed)+'/s · ~'+Math.ceil((j.size-sent)/Math.max(1,speed))+' s left')};
  const meter=liveMeter('uplive',j.size,sent);
  const send=async(index,blob)=>{if(!blob)throw Error('Temporary encrypted part missing; cancel and restart');try{
- if(binaryParts){await transferXHR('/api/v3',blob,{'Content-Type':'application/octet-stream','X-FD-Code':j.init.code,'X-FD-Token':j.init.token,'X-FD-Index':String(index)},n=>meter.set(index,n,blob.size),true)}
- else{const encoded=await encode(blob),body=JSON.stringify({action:'part',code:j.init.code,token:j.init.token,index,data:encoded});await transferXHR('/api/v3',body,{'Content-Type':'application/json'},n=>meter.set(index,n*blob.size/body.length,blob.size),true)}
+ let uploaded=false;
+ if(binaryParts){try{await transferXHR('/api/v3',blob,{'Content-Type':'application/octet-stream','X-FD-Code':j.init.code,'X-FD-Token':j.init.token,'X-FD-Index':String(index)},n=>meter.set(index,n,blob.size),true);uploaded=true}catch(e){if(![400,413,415,500,502,503,504].includes(e.status)&&e.status)throw e;meter.clear(index);}}
+ if(!uploaded){const encoded=await encode(blob),body=JSON.stringify({action:'part',code:j.init.code,token:j.init.token,index,data:encoded});await transferXHR('/api/v3',body,{'Content-Type':'application/json'},n=>meter.set(index,n*blob.size/body.length,blob.size),true)}
  }catch(e){meter.clear(index);throw e}
  meter.ack(index,blob.size);
  };
