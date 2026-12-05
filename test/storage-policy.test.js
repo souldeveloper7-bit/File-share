@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {webcrypto} from 'node:crypto';
 if(!globalThis.crypto)globalThis.crypto=webcrypto;
-import {CAPS,configured,selectProvider,providerOf,usagePipeline} from '../lib/storage-policy.js';
+import {CAPS,ACTIVE_POOLS,configured,selectProvider,providerOf,usagePipeline} from '../lib/storage-policy.js';
 import {createStorage} from '../lib/storage-router.js';
 import {encryptFile,decryptFile} from '../lib/encrypted-file.js';
 import {makeCode,parseCode} from '../lib/share-code.js';
@@ -13,11 +13,11 @@ test('Blob capacity increased conservatively; disconnected providers not selecte
  assert.equal(selectProvider(100000000,{blob:900000000},enabled),'blob');
  assert.equal(selectProvider(100000001,{blob:900000000},enabled),null);
 });
-test('Enabled pools spill over without exceeding reserved capacity',()=>{
- const enabled={blob:true,supabase:true,r2:true,b2:false};
- assert.equal(selectProvider(100000000,{supabase:950000000},enabled),'r2');
- assert.equal(selectProvider(100000000,{supabase:950000000,r2:8950000000},enabled),'blob');
- assert.equal(selectProvider(100000000,{supabase:950000000,r2:8950000000,blob:950000000},enabled),null);
+test('Active pools spill over without exceeding reserved capacity',()=>{
+ const enabled={blob:true,supabase:true,box:true,r2:true,b2:true};
+ assert.equal(selectProvider(100000000,{supabase:950000000},enabled),'blob');
+ assert.equal(selectProvider(100000000,{supabase:950000000,blob:950000000},enabled),'box');
+ assert.equal(selectProvider(100000000,{supabase:950000000,blob:950000000,box:8950000000},enabled),null);
  assert.throws(()=>selectProvider(0,{},enabled));
 });
 test('External providers need explicit activation and complete credentials',()=>{
@@ -61,10 +61,9 @@ test('Single-code authenticated encryption round trip and incorrect key rejectio
  await assert.rejects(decryptFile(sealed.file,'A'.repeat(43)));
 });
 
-test('B2 requires explicit activation and matching endpoint, selects before existing providers',()=>{
- const env={FLASHDROP_B2_ENABLED:'true',B2_KEY_ID:'mock',B2_APPLICATION_KEY:'mock',B2_BUCKET:'private',B2_REGION:'us-east-005',B2_ENDPOINT:'https://s3.us-east-005.backblazeb2.com'};
- assert.equal(configured(env).b2,true);assert.equal(configured({...env,B2_ENDPOINT:'https://example.com'}).b2,false);assert.equal(configured({...env,FLASHDROP_B2_ENABLED:'false'}).b2,false);
- const enabled={b2:true,supabase:true,blob:true};assert.equal(CAPS.b2,10000000000);assert.equal(selectProvider(100000000,{b2:9900000000},enabled),'b2');assert.equal(selectProvider(100000001,{b2:9900000000},enabled),'supabase');assert.equal(providerOf({version:3,provider:'b2'}),'b2');
+test('Retired B2 and R2 cannot receive new uploads, legacy identity retained',()=>{
+ const env={FLASHDROP_B2_ENABLED:'true',B2_KEY_ID:'mock',B2_APPLICATION_KEY:'mock',B2_BUCKET:'private',B2_REGION:'us-east-005',B2_ENDPOINT:'https://s3.us-east-005.backblazeb2.com',FLASHDROP_R2_ENABLED:'true',R2_ACCOUNT_ID:'mock',R2_ACCESS_KEY_ID:'mock',R2_SECRET_ACCESS_KEY:'mock',R2_BUCKET:'mock'};
+ assert.equal(configured(env).b2,false);assert.equal(configured(env).r2,false);assert.deepEqual(ACTIVE_POOLS,['supabase','blob','box']);assert.equal(selectProvider(100,{},{b2:true,r2:true}),null);assert.equal(providerOf({version:3,provider:'b2'}),'b2');
 });
 
 test('Box is opt-in and preserves existing provider ordering',()=>{const env={BOX_CLIENT_ID:'mock',BOX_CLIENT_SECRET:'mock',BOX_FOLDER_ID:'123',BOX_USER_ID:'456',FLASHDROP_KEY_WRAP_V1:'a'.repeat(64)};assert.equal(configured(env).box,false);assert.equal(configured({...env,FLASHDROP_BOX_ENABLED:'true'}).box,true);assert.equal(selectProvider(100,{},{blob:true,box:true}),'blob');assert.equal(selectProvider(100,{blob:CAPS.blob},{blob:true,box:true}),'box');assert.equal(selectProvider(101,{box:CAPS.box-100},{box:true}),null)});
