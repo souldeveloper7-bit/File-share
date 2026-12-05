@@ -11,15 +11,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: f8cfd8d7db7f886dbb2d9d031a29ac0c4dc4a7ea
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Benchmark 5 MB synthetic file against production
+      - name: Benchmark 5 MB with Turbo parallel engine
         run: |
           node --input-type=module <<'NODE'
           import {randomBytes,createHash} from 'node:crypto';
-          import {encryptFile,decryptFile} from './lib/encrypted-file.js';
+          import {createEncryptedSource,decryptTransport,uploadWindow,prefetchParts} from './lib/stream-transfer.js';
           import {performance} from 'node:perf_hooks';
           const base='https://flashdrop-pro.vercel.app/api/v3';
           const elapsed=t=>Math.round(performance.now()-t);
@@ -27,21 +28,21 @@ jobs:
           async function post(body){const r=await fetch(base,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(60000)});if(!r.ok)throw Error(body.action+' HTTP '+r.status);return r}
           for(let i=0;i<3;i++){const t=performance.now();const r=await fetch(base,{cache:'no-store',signal:AbortSignal.timeout(15000)});await r.text();console.log('API_SAMPLE_MS',elapsed(t),'HTTP',r.status);}
           const bytes=randomBytes(5000000);let t=performance.now();
-          const sealed=await encryptFile(new File([bytes],'flashdrop-synthetic-benchmark.bin'));
+          const sealed=await createEncryptedSource(new File([bytes],'flashdrop-turbo-benchmark.bin'));
           console.log('ENCRYPT_MS',elapsed(t));
-          const payload=Buffer.from(await sealed.file.arrayBuffer());
+          const payloadSize=sealed.size;
           let a,finished=false;
           try{
-            t=performance.now();a=await (await post({action:'init',encrypted:true,size:payload.length,days:1,keyMode:'short',fileKey:sealed.secret,uploadToken:randomBytes(32).toString('hex')})).json();
+            t=performance.now();a=await (await post({action:'init',encrypted:true,size:payloadSize,days:1,keyMode:'short',fileKey:sealed.secret,uploadToken:randomBytes(32).toString('hex')})).json();
             console.log('INIT_MS',elapsed(t),'PROVIDER',a.provider);
             t=performance.now();
-            for(let i=0;i<a.parts;i++)await (await post({action:'part',code:a.code,token:a.token,index:i,data:payload.subarray(i*a.partSize,(i+1)*a.partSize).toString('base64')})).json();
+            await uploadWindow({job:{next:0,init:a},received:new Set(),window:4,readPart:i=>sealed.read(Math.min(a.partSize,payloadSize-i*a.partSize)),sendPart:async(i,blob)=>{await (await post({action:'part',code:a.code,token:a.token,index:i,data:Buffer.from(await blob.arrayBuffer()).toString('base64')})).json()}});
             console.log('UPLOAD_MS',elapsed(t),'BYTES',bytes.length);
             t=performance.now();await (await post({action:'finish',code:a.code,token:a.token})).json();finished=true;console.log('FINISH_MS',elapsed(t));
             t=performance.now();const info=await (await post({action:'info',code:a.code})).json();console.log('INFO_MS',elapsed(t));
-            t=performance.now();const chunks=[];for(let i=0;i<info.parts;i++)chunks.push(Buffer.from(await (await post({action:'chunk',code:a.code,grant:info.grant,index:i})).arrayBuffer()));
-            console.log('DOWNLOAD_MS',elapsed(t),'BYTES',bytes.length);
-            t=performance.now();const opened=await decryptFile(new Blob(chunks),info.fileKey);const actual=Buffer.from(await opened.file.arrayBuffer());
+            t=performance.now();const reader=prefetchParts(info.parts,4,async i=>await (await post({action:'chunk',code:a.code,grant:info.grant,index:i})).arrayBuffer());let opened;try{opened=await decryptTransport({size:info.size,parts:info.parts,partSize:a.partSize,secret:info.fileKey,getPart:i=>reader.read(i)})}finally{await reader.close()}
+            const actual=Buffer.from(await opened.file.arrayBuffer());console.log('DOWNLOAD_AND_DECRYPT_MS',elapsed(t),'BYTES',bytes.length);
+            t=performance.now();
             console.log('DECRYPT_MS',elapsed(t),'INTEGRITY',digest(actual)===digest(bytes)?'PASS':'FAIL');
             if(digest(actual)!==digest(bytes))throw Error('Integrity mismatch');
             console.log('Synthetic test transfer expires in 1 day.');
