@@ -1,7 +1,7 @@
-name: Box storage staging tests
+name: FlashDrop integration tests
 on:
   push:
-    branches: [box-storage-staging]
+    branches: [box-storage-staging, flashdrop-final-integration]
   workflow_dispatch:
 permissions:
   contents: read
