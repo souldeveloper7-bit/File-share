@@ -39,3 +39,6 @@ el('telegramsave').onclick=async()=>{const button=el('telegramsave');button.disa
 
 async function telegramNavigation(enabled){const buttons=[el('telegramenable'),el('telegramdisable')];buttons.forEach(b=>b.disabled=true);try{await call({action:'telegramNavigation',enabled});await checkTelegram();status(enabled?'Telegram website navigation enabled.':'Telegram bot disabled.')}catch(e){status(e.message)}finally{buttons.forEach(b=>b.disabled=false)}}
 el('telegramenable').onclick=()=>telegramNavigation(true);el('telegramdisable').onclick=()=>telegramNavigation(false);
+
+async function setBoxUploads(enabled){const buttons=[el('boxenable'),el('boxdisable')];buttons.forEach(b=>b.disabled=true);try{await call({action:'boxUploads',enabled});await load();status(enabled?'Box read/write/delete and quota checks passed. Uploads enabled.':'Box uploads disabled. Existing files retained.')}catch(e){status(e.message)}finally{buttons.forEach(b=>b.disabled=false)}}
+el('boxenable').onclick=()=>setBoxUploads(true);el('boxdisable').onclick=()=>setBoxUploads(false);
