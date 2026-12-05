@@ -67,3 +67,5 @@ test('Retired B2 and R2 cannot receive new uploads, legacy identity retained',()
 });
 
 test('Box is opt-in and preserves existing provider ordering',()=>{const env={BOX_CLIENT_ID:'mock',BOX_CLIENT_SECRET:'mock',BOX_FOLDER_ID:'123',BOX_USER_ID:'456',FLASHDROP_KEY_WRAP_V1:'a'.repeat(64)};assert.equal(configured(env).box,false);assert.equal(configured({...env,FLASHDROP_BOX_ENABLED:'true'}).box,true);assert.equal(selectProvider(100,{},{blob:true,box:true}),'blob');assert.equal(selectProvider(100,{blob:CAPS.blob},{blob:true,box:true}),'box');assert.equal(selectProvider(101,{box:CAPS.box-100},{box:true}),null)});
+
+test('Box admin setting can enable or disable only with complete credentials',()=>{const env={BOX_CLIENT_ID:'mock',BOX_CLIENT_SECRET:'mock',BOX_FOLDER_ID:'123',BOX_USER_ID:'456',FLASHDROP_KEY_WRAP_V1:'a'.repeat(64)};assert.equal(configured(env,{boxUploadsEnabled:true}).box,true);assert.equal(configured({...env,BOX_FOLDER_ID:''},{boxUploadsEnabled:true}).box,false);assert.equal(configured({...env,FLASHDROP_BOX_ENABLED:'true'},{boxUploadsEnabled:false}).box,false)});
