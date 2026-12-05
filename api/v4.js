@@ -1,3 +1,4 @@
+import {configuredLimits,validUploadSize} from '../lib/admin-session.js';
 import {MongoClient} from 'mongodb';
 import {randomBytes,randomInt,randomUUID,createHash,scryptSync,timingSafeEqual} from 'node:crypto';
 import {createDrive,driveConfigured,MAX_DRIVE_BYTES,DRIVE_PART_BYTES,partBounds} from '../lib/drive.js';
@@ -9,9 +10,9 @@ const hash=(p,s)=>scryptSync(p,s,32).toString('hex');
 async function database(){connection ||= new MongoClient(process.env.MONGODB_URI,{serverSelectionTimeoutMS:8000}).connect().catch(e=>{connection=null;throw e});return (await connection).db('flashdrop')}
 export default async function handler(req,res){
  res.setHeader('Cache-Control','no-store');
- if(req.method==='GET')return res.json({enabled:enabled(),maxBytes:100000000});
+ if(req.method==='GET')return res.json({enabled:false,maxBytes:100000000});
  if(req.method!=='POST')return res.status(405).json({error:'Method not allowed'});
- if(!enabled())return res.status(503).json({error:'Drive storage is not enabled'});
+ if(req.body?.action==='init')return res.status(410).json({error:'Google Drive is retired for new uploads'});if(!driveConfigured())return res.status(503).json({error:'Legacy Drive storage is not configured'});
  try{
  const b=req.body||{},p=b.password??'',action=b.action;
  if(typeof p!=='string'||p.length>128)return res.status(400).json({error:'Invalid password'});
@@ -25,7 +26,7 @@ export default async function handler(req,res){
 if(b.encrypted!==true)return res.status(400).json({error:'Use the updated encrypted upload page'});
  const settings=await db.collection('settings').findOne({_id:'global'});
  if(settings?.paused)return res.status(503).json({error:'Uploads paused'});
- let expiresAt;try{if(b.size>100020000)throw Error('100 MB file limit');partBounds(b.size,0);expiresAt=expiry(b.days)}catch(e){return res.status(400).json({error:e.message})}
+ let expiresAt;try{if(!validUploadSize(b.size,Math.min(100000000,configuredLimits(settings).publicUploadBytes)))throw Error('Upload limit exceeded');partBounds(b.size,0);expiresAt=expiry(b.days)}catch(e){return res.status(400).json({error:e.message})}
  const quota=await drive.quota();
  if(quota.remaining===null)return res.status(503).json({error:'Free quota could not be verified'});
  // Leave 1 GB for the account owner and reserve pending transfers.

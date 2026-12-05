@@ -1,12 +1,14 @@
+import {saveTelegram,telegramStatus,setTelegramNavigation} from '../lib/telegram-settings.js';
 import {readFactor,factorVersion,consumeFactor,newEnrollment,verifyEnrollment} from '../lib/admin-totp.js';
 import {purgeTransfer} from '../lib/purge-transfer.js';
-import {issueAdminSession,isAdmin,setAdminCookie} from '../lib/admin-session.js';
+import {issueAdminSession,isAdmin,setAdminCookie,configuredLimits,validLimits} from '../lib/admin-session.js';
 import {createDrive,driveConfigured} from '../lib/drive.js';
 const drive=createDrive();
 import {MongoClient} from 'mongodb';
+import {createBoxAuth,boxConfigured} from '../lib/box-auth.js';
 import {createStorage} from '../lib/storage-router.js';
-import {CAPS,LABELS,configured,providerOf,usagePipeline} from '../lib/storage-policy.js';
-const storage=createStorage();
+import {CAPS,LABELS,ACTIVE_POOLS,configured,providerOf,usagePipeline} from '../lib/storage-policy.js';
+const storage=createStorage(),boxAuth=createBoxAuth();
 import {createHash,createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
 let conn;
 async function db(){conn ||= new MongoClient(process.env.MONGODB_URI,{serverSelectionTimeoutMS:8000}).connect().catch(e=>{conn=null;throw e});return (await conn).db('flashdrop')}
@@ -55,15 +57,22 @@ if(['totpBegin','totpEnable','totpDisable'].includes(action)){
  if(!r.modifiedCount)return res.status(409).json({error:'Authenticator settings changed'});
  setAdminCookie(res,'',0);return res.json({ok:true,enabled:false});
 }
+if(action==='boxConnect'){
+ if(!boxConfigured())return res.status(503).json({error:'Box configuration incomplete'});
+ const {url,browser}=await boxAuth.begin();
+ res.setHeader('Set-Cookie','fd_box_oauth='+browser+'; Path=/api/box-callback; Max-Age=600; HttpOnly; Secure; SameSite=Lax');
+ return res.json({url});
+}
+if(action==='boxUploads'){if(typeof b.enabled!=='boolean')return res.status(400).json({error:'Invalid setting'});if(b.enabled){if(!boxConfigured())return res.status(503).json({error:'Box configuration incomplete'});try{const quota=await storage.boxQuota();if(!Number.isSafeInteger(quota.remaining)||quota.remaining<=1000000000||!await storage.checkProvider('box',{force:true}))throw Error('Health failed')}catch{return res.status(503).json({error:'Box authorization, quota or read/write/delete check failed. Uploads not enabled.'})}}await d.collection('settings').updateOne({_id:'global'},{$set:{boxUploadsEnabled:b.enabled}},{upsert:true});return res.json({ok:true})}
 if(action==='health'){
- const enabled=configured(),checks=await Promise.all(Object.keys(enabled).map(async p=>({id:p,configured:enabled[p],healthy:enabled[p]?await storage.checkProvider(p,{force:true}):null})));
+ const enabled=configured(process.env,await d.collection('settings').findOne({_id:'global'})),checks=await Promise.all(ACTIVE_POOLS.map(async p=>({id:p,configured:enabled[p],healthy:enabled[p]?await storage.checkProvider(p,{force:true}):null})));
  return res.json({checks,checkedAt:new Date()});
 }
 if(action==='list'){
 const now=new Date(),page=Number.isInteger(b.page)?Math.min(Math.max(0,b.page),10000):0,match={};
 if(b.provider==='drive')match.version=4;
 if(b.provider==='blob'){match.version={$ne:4};match.provider={$in:[null,'blob']};}
-if(['r2','supabase','b2'].includes(b.provider))match.provider=b.provider;
+if(['r2','supabase','b2','box'].includes(b.provider))match.provider=b.provider;
 if(typeof b.search==='string'&&b.search.trim()){
  const term=b.search.trim().slice(0,100);
  match.$or=[{_id:term},{$expr:{$gte:[{$indexOfCP:[{$toLower:{$ifNull:['$name','']}},{$literal:term.toLowerCase()}]},0]}}];
@@ -79,12 +88,17 @@ c.aggregate([{$group:{_id:null,total:{$sum:1},active:{$sum:{$cond:[{$and:['$read
 d.collection('settings').findOne({_id:'global'})]);
 const providers=await c.aggregate(usagePipeline()).toArray();
 const used=Object.fromEntries(providers.map(p=>[p._id,p.bytes]));
-const enabled=configured();
-const storagePools=Object.keys(CAPS).map(id=>({id,label:LABELS[id],enabled:enabled[id],limit:CAPS[id],reserved:used[id]||0,free:enabled[id]?Math.max(0,CAPS[id]-(used[id]||0)):null,files:providers.find(p=>p._id===id)?.files||0}));
+const enabled=configured(process.env,settings);
+const storagePools=ACTIVE_POOLS.map(id=>({id,label:LABELS[id],enabled:enabled[id],limit:CAPS[id],reserved:used[id]||0,free:enabled[id]?Math.max(0,CAPS[id]-(used[id]||0)):null,files:providers.find(p=>p._id===id)?.files||0}));
 const blobReservation=used.blob||0;
-let quota=null,driveStatus='not configured';if(driveConfigured()){try{quota=await drive.quota();driveStatus=process.env.GOOGLE_DRIVE_ENABLED==='true'?'enabled':'authorized, disabled'}catch{driveStatus='authorization error'}}
-return res.json({providers,storagePools,quota,driveStatus,blobLimit:CAPS.blob,blobReservation,blobFree:Math.max(0,CAPS.blob-blobReservation),rows,total,stats:stats[0]||{total:0,active:0,expired:0,bytes:0,downloads:0},paused:!!settings?.paused,page,totpEnabled:!!factor?.enabled,recoveryRemaining:factor?.enabled?(factor.recoveryHashes||[]).length:0});
+let quota=null,driveStatus='retired';
+const boxAuthRow=await d.collection('box_auth').findOne({_id:'box-storage-01'},{projection:{_id:1,authError:1,'tokens.v':1}});const boxStatus=!boxConfigured()?'Configuration incomplete':!boxAuthRow?.tokens?'Authorization required':boxAuthRow.authError?'Reauthorization required':enabled.box?'Authorized; health not checked':'Authorized; uploads disabled';
+return res.json({providers,storagePools,quota,driveStatus,boxStatus,boxUploadsEnabled:enabled.box,blobLimit:CAPS.blob,blobReservation,blobFree:Math.max(0,CAPS.blob-blobReservation),rows,total,stats:stats[0]||{total:0,active:0,expired:0,bytes:0,downloads:0},paused:!!settings?.paused,...configuredLimits(settings),page,totpEnabled:!!factor?.enabled,recoveryRemaining:factor?.enabled?(factor.recoveryHashes||[]).length:0});
 }
+if(action==='telegramNavigation'){try{return res.json(await setTelegramNavigation(d,b.enabled))}catch{return res.status(400).json({error:'Telegram webhook setup failed. Check the bot configuration.'})}}
+if(action==='telegramStatus')return res.json(await telegramStatus(d));
+if(action==='telegramSave'){try{return res.json(await saveTelegram(d,{token:b.token,channelId:b.channelId,adminId:b.adminId}))}catch{return res.status(400).json({error:'Telegram settings could not be saved. Verify the token, private channel and bot permissions.'})}}
+if(action==='uploadLimits'){const {publicUploadBytes,adminUploadBytes}=b;if(!validLimits(publicUploadBytes,adminUploadBytes))return res.status(400).json({error:'Use whole MB limits: 1 ≤ public ≤ admin ≤ 500'});await d.collection('settings').updateOne({_id:'global'},{$set:{publicUploadBytes,adminUploadBytes}},{upsert:true});return res.json({ok:true})}
 if(action==='pause'){if(typeof b.paused!=='boolean')return res.status(400).json({error:'Invalid setting'});await d.collection('settings').updateOne({_id:'global'},{$set:{paused:b.paused}},{upsert:true});return res.json({ok:true})}
 if(action==='delete'){
 if(typeof b.code!=='string'||!/^\d{6}$/.test(b.code))return res.status(400).json({error:'Invalid transfer'});

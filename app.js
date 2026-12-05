@@ -1,10 +1,10 @@
 import {parseCode,linkCode} from '/lib/share-code.js';
-import {createEncryptedSource,decryptTransport} from '/lib/stream-transfer.js';
+import {createEncryptedSource,decryptTransport,transferWindow,prefetchParts,uploadWindow} from '/lib/stream-transfer.js';
 import {openPendingStore,putJob,putPart,listJobs,getPart,clearJob,enoughDeviceSpace} from '/lib/pending-store.js';
 import {bundleFiles} from '/lib/bundle.js';
 import {transferMatrix,drawShareCard,shareMessage} from '/lib/qr-share.js';
-const el=id=>document.getElementById(id);let MAX=100000000,uploadPath='/api/v3';
-async function refreshLimit(){try{const res=await fetch('/api/v3',{cache:'no-store',credentials:'same-origin'});if(!res.ok)throw Error();const j=await res.json();MAX=j.admin===true&&j.maxBytes===500000000?500000000:100000000;}catch{MAX=100000000}el('uploadlimit').textContent='Up to '+MAX/1000000+' MB total';el('limitmetric').textContent=MAX/1000000+' MB';el('rolelabel').textContent=MAX===500000000?'Admin upload mode':'Public upload mode · Admin sign-in unlocks 500 MB';return MAX;}
+const el=id=>document.getElementById(id);let adminMode=false,neverExpiry=false;let binaryParts=false;let MAX=100000000,uploadPath='/api/v3';
+async function refreshLimit(){try{const res=await fetch('/api/v3',{cache:'no-store',credentials:'same-origin'});if(!res.ok)throw Error();const j=await res.json();if(!Number.isSafeInteger(j.maxBytes)||j.maxBytes<1000000||j.maxBytes>500000000)throw Error();MAX=j.maxBytes;adminMode=j.admin===true;binaryParts=j.binaryParts===true;}catch{MAX=0;adminMode=false;binaryParts=false}el('neverexpiry').hidden=!adminMode;if(!adminMode)neverExpiry=false;syncDays();el('uploadlimit').textContent='Up to '+MAX/1000000+' MB total';el('limitmetric').textContent=MAX/1000000+' MB';el('rolelabel').textContent=adminMode?'Admin upload mode':'Public upload mode';return MAX;}
 let selected=null,current=null,busy=false,qrFile=null,uploadJob=null,cancelRequested=false,activeDownload=false;const key='flashdrop.history.v2';
 const link=(code,secret)=>location.origin+(secret?'/?code='+encodeURIComponent(code)+'#key='+encodeURIComponent(secret):'/#code='+encodeURIComponent(code));
 const size=n=>n<1000?n+' B':n<1000000?(n/1000).toFixed(1)+' KB':(n/1000000).toFixed(2)+' MB';
@@ -21,13 +21,34 @@ el('usetext').onclick=()=>{if(busy||packing||uploadJob)return;const value=el('qu
 function select(f){if(busy||uploadJob)return;if(!f){selected=null;el('file').value='';el('selected').hidden=true;return}if(!f.size||f.size>MAX){select(null);status('result','Choose a non-empty file within the current upload limit.','error');return}selected=f;el('filename').textContent=f.name+' · '+size(f.size);el('selected').hidden=false;status('result','File ready')}
 el('drop').onclick=()=>el('file').click();el('file').onchange=()=>chooseFiles(el('file').files);el('remove').onclick=()=>select(null);
 for(const type of ['dragover','dragenter'])el('drop').addEventListener(type,e=>{e.preventDefault();el('drop').classList.add('drag')});for(const type of ['dragleave','drop'])el('drop').addEventListener(type,e=>{e.preventDefault();el('drop').classList.remove('drag');if(type==='drop')chooseFiles(e.dataTransfer.files)});
-const syncDays=()=>document.querySelectorAll('[data-days]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.days===el('days').value)));document.querySelectorAll('[data-days]').forEach(b=>b.onclick=()=>{el('days').value=b.dataset.days;syncDays()});el('days').oninput=syncDays;
+const syncDays=()=>document.querySelectorAll('[data-days]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.days===(neverExpiry?'never':el('days').value))));document.querySelectorAll('[data-days]').forEach(b=>b.onclick=()=>{neverExpiry=b.dataset.days==='never'&&adminMode;if(!neverExpiry)el('days').value=b.dataset.days;syncDays()});el('days').oninput=()=>{neverExpiry=false;syncDays()};
 document.querySelectorAll('[data-toggle]').forEach(b=>b.onclick=()=>{const i=el(b.dataset.toggle);i.type=i.type==='password'?'text':'password';b.textContent=i.type==='password'?'Show':'Hide'});
 
 function mode(receive){el('sendpanel').hidden=receive;el('receivepanel').hidden=!receive;el('sendtab').setAttribute('aria-selected',String(!receive));el('receivetab').setAttribute('aria-selected',String(receive))}
 el('sendtab').onclick=()=>mode(false);el('receivetab').onclick=()=>mode(true);
 try{const incoming=linkCode(location.href);if(incoming){el('code').value=incoming;history.replaceState(null,'',location.pathname);mode(true);}}catch{status('status','Invalid share link','error')}
 async function request(body,path='/api/v3'){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(60000)});if(!r.ok){let m;try{m=(await r.json()).error}catch{}const e=Error(m||'Request failed ('+r.status+')');e.status=r.status;e.retryAfter=Number(r.headers.get('Retry-After'))||60;throw e}return r}
+const networkWindow=()=>transferWindow({saveData:navigator.connection?.saveData,effectiveType:navigator.connection?.effectiveType,deviceMemory:navigator.deviceMemory,hardwareConcurrency:navigator.hardwareConcurrency});
+// XHR exposes actual in-flight byte progress, including before a chunk is acknowledged.
+function transferXHR(path,body,headers,onProgress,upload=false){
+ return new Promise((resolve,reject)=>{
+  const x=new XMLHttpRequest();x.open('POST',path);x.timeout=60000;x.responseType='arraybuffer';
+  for(const [k,v] of Object.entries(headers))x.setRequestHeader(k,v);
+  (upload?x.upload:x).onprogress=e=>onProgress(e.loaded);
+  x.onload=()=>{if(x.status>=200&&x.status<300)return resolve(x.response);let msg;try{msg=JSON.parse(new TextDecoder().decode(x.response)).error}catch{}const e=Error(msg||'Request failed ('+x.status+')');e.status=x.status;e.retryAfter=Number(x.getResponseHeader('Retry-After'))||60;reject(e)};
+  x.onerror=()=>reject(Error('Network interrupted'));x.ontimeout=()=>reject(Error('Transfer timed out'));x.onabort=()=>reject(Error('Transfer interrupted'));x.send(body);
+ });
+}
+function liveMeter(id,total,initial=0){
+ const node=el(id),inflight=new Map();let done=initial;const started=performance.now(),samples=[{at:started,bytes:initial}];
+ const draw=()=>{const now=performance.now(),n=Math.min(total,done+[...inflight.values()].reduce((a,b)=>a+b,0));
+ if(now-samples.at(-1).at>=250){samples.push({at:now,bytes:n});while(samples.length>2&&samples[1].at<=now-5000)samples.shift()}
+ const base=samples[0],speed=Math.max(0,(n-base.bytes)/Math.max(.25,(now-base.at)/1000)),average=Math.max(0,(done-initial)/Math.max(.25,(now-started)/1000));
+ const eta=speed>1?Math.ceil((total-n)/speed):null;
+ node.textContent=size(n)+' / '+size(total)+' · '+(100*n/total).toFixed(1)+'% | '+(speed*8/1000000).toFixed(2)+' Mbps · '+size(speed)+'/s (5s avg) | Confirmed avg '+(average*8/1000000).toFixed(2)+' Mbps | ETA '+(eta===null?'—':eta+'s')+' · '+Math.floor((now-started)/1000)+'s elapsed';};
+ node.hidden=false;draw();const timer=setInterval(draw,350);
+ return {set(i,n,max){inflight.set(i,Math.min(max,Math.max(0,n)));draw()},clear(i){inflight.delete(i)},ack(i,n){inflight.delete(i);done+=n;draw()},close(){clearInterval(timer);draw();node.hidden=true}};
+}
 let paused=false;
 const pauseButton=document.createElement('button');pauseButton.type='button';pauseButton.textContent='Pause transfer';pauseButton.hidden=true;el('progress').after(pauseButton);
 pauseButton.onclick=()=>{paused=!paused;pauseButton.textContent=paused?'Resume transfer':'Pause transfer'};
@@ -55,10 +76,10 @@ function syncUploadControls(){
 }
 function resetJob(){uploadJob=null;selected=null;el('file').value='';el('selected').hidden=true;cancelRequested=false}
 async function clearLocal(job){if(job?.db){try{await clearJob(job.db,job.id)}catch{}job.db.close()}}
-function showTransfer(j){current={code:j.code,expiresAt:j.expiresAt};el('outcode').textContent=j.code;el('expires').textContent='Expires '+new Date(j.expiresAt).toLocaleString();el('success').hidden=false;try{prepareQR()}catch{el('qrwrap').hidden=true;qrFile=null}status('result','Transfer created. Save your six-digit code or link; anyone with it can download.','success')}
+function showTransfer(j){current={code:j.code,expiresAt:j.expiresAt};el('outcode').textContent=j.code;el('expires').textContent=String(j.expiresAt).startsWith('9999-12-31')?'Never expires':'Expires '+new Date(j.expiresAt).toLocaleString();el('success').hidden=false;try{prepareQR()}catch{el('qrwrap').hidden=true;qrFile=null}status('result','Transfer created. Save your six-digit code or link; anyone with it can download.','success')}
 function storedJob(j,state){return {id:j.id,createdAt:j.createdAt,size:j.size,init:j.init,state}}
 async function createJob(file){
- const source=await createEncryptedSource(file),j={id:typeof crypto.randomUUID==='function'?crypto.randomUUID():token(),createdAt:Date.now(),source,size:source.size,secret:source.secret,token:token(),days:Number(el('days').value),stageIndex:0,next:0,staged:false,db:null};
+ const source=await createEncryptedSource(file),j={id:typeof crypto.randomUUID==='function'?crypto.randomUUID():token(),createdAt:Date.now(),source,size:source.size,secret:source.secret,token:token(),days:neverExpiry&&adminMode?'never':Number(el('days').value),stageIndex:0,next:0,staged:false,db:null};
  if(!el('directmode').checked&&await enoughDeviceSpace(j.size)){try{j.db=await openPendingStore()}catch{}}
  return j;
 }
@@ -94,19 +115,23 @@ async function sendJob(j){
  const received=new Set(info.received),partSize=j.init.partSize;
  let sent=[...received].reduce((n,i)=>n+Math.min(partSize,j.size-i*partSize),0),startSent=sent;const started=performance.now();
  const progress=n=>{sent+=n;const speed=(sent-startSent)/Math.max(.1,(performance.now()-started)/1000);el('progress').value=Math.round((j.staged?20:0)+(j.staged?80:100)*sent/j.size);status('result',size(sent)+' / '+size(j.size)+' · '+size(speed)+'/s · ~'+Math.ceil((j.size-sent)/Math.max(1,speed))+' s left')};
- const send=async(index,blob)=>{if(!blob)throw Error('Temporary encrypted part missing; cancel and restart');await request({action:'part',code:j.init.code,token:j.init.token,index,data:await encode(blob)})};
+ const meter=liveMeter('uplive',j.size,sent);
+ const send=async(index,blob)=>{if(!blob)throw Error('Temporary encrypted part missing; cancel and restart');try{
+ let uploaded=false;
+ if(binaryParts){try{await transferXHR('/api/v3',blob,{'Content-Type':'application/octet-stream','X-FD-Code':j.init.code,'X-FD-Token':j.init.token,'X-FD-Index':String(index)},n=>meter.set(index,n,blob.size),true);uploaded=true}catch(e){if(![400,413,415,500,502,503,504].includes(e.status)&&e.status)throw e;meter.clear(index);}}
+ if(!uploaded){const encoded=await encode(blob),body=JSON.stringify({action:'part',code:j.init.code,token:j.init.token,index,data:encoded});await transferXHR('/api/v3',body,{'Content-Type':'application/json'},n=>meter.set(index,n*blob.size/body.length,blob.size),true)}
+ }catch(e){meter.clear(index);throw e}
+ meter.ack(index,blob.size);
+ };
+ try{
  if(j.staged){
   const missing=Array.from({length:j.init.parts},(_,i)=>i).filter(i=>!received.has(i));
-  await parallelParts(missing.length,navigator.connection?.saveData?1:3,async i=>send(missing[i],await getPart(j.db,j.id,missing[i])),(_,i)=>progress(Math.min(partSize,j.size-missing[i]*partSize)),true,stopped);
+  await parallelParts(missing.length,networkWindow(),async i=>send(missing[i],await getPart(j.db,j.id,missing[i])),(_,i)=>progress(Math.min(partSize,j.size-missing[i]*partSize)),true,stopped);
  }else{
-  for(let i=0;i<j.next;i++)if(!received.has(i))throw Error('An acknowledged part is missing; cancel and restart this upload.');
-  while(j.next<j.init.parts){assertRunning(stopped);while(paused)await wait(250,stopped);const i=j.next,n=Math.min(partSize,j.size-i*partSize);
-   if(!j.pending)j.pending=await j.source.read(n);
-   if(!received.has(i)){await retryPart(()=>send(i,j.pending),i,true,stopped,true);progress(n)}
-   j.pending=null;j.next++;
-  }
+  await uploadWindow({job:j,received,window:networkWindow(),readPart:i=>j.source.read(Math.min(partSize,j.size-i*partSize)),sendPart:(i,blob)=>retryPart(()=>send(i,blob),i,true,stopped,true),onAck:i=>progress(Math.min(partSize,j.size-i*partSize)),beforeRead:async()=>{assertRunning(stopped);while(paused)await wait(250,stopped)}});
  }
- assertRunning(stopped);return retryPart(async()=> (await request({action:'finish',code:j.init.code,token:j.init.token})).json(),0,true,stopped,true);
+ assertRunning(stopped);return await retryPart(async()=> (await request({action:'finish',code:j.init.code,token:j.init.token})).json(),0,true,stopped,true);
+ }finally{meter.close()}
 }
 el('send').onsubmit=async e=>{
  e.preventDefault();if(busy||packing||uploadJob?.needsRestart)return;if(!selected&&!uploadJob){status('result','Choose a file first.','error');return}
@@ -161,10 +186,13 @@ el('receive').onsubmit=async e=>{
   else{
    const route=info.provider==='drive'?'/api/v4':'/api/v3',partSize=info.provider==='drive'?3*1024*1024:2500000;
    let total=0;const started=performance.now();
-   const fetchPart=async i=>{const r=await request({action:'chunk',code,password,grant,index:i},route),data=await r.arrayBuffer();total+=data.byteLength;el('downprogress').value=Math.round(total/info.size*100);status('status',size(total)+' / '+size(info.size)+' · '+size(total/Math.max(.1,(performance.now()-started)/1000))+'/s');return data};
-   if(info.encrypted){const opened=await decryptTransport({size:info.size,parts:info.parts,partSize,secret,sink,getPart:i=>retryPart(fetchPart,i)});file=opened.file;name=opened.name}
-   else{const parts=[];await parallelParts(info.parts,3,async i=>{parts[i]=await fetchPart(i)},()=>{});if(total!==info.size)throw Error('File incomplete. Try again.');file=new Blob(parts,{type:'application/octet-stream'})}
+   const meter=liveMeter('downlive',info.size);
+   const fetchPart=async i=>{let data;try{data=await transferXHR(route,JSON.stringify({action:'chunk',code,password,grant,index:i}),{'Content-Type':'application/json'},n=>meter.set(i,n,Math.min(partSize,info.size-i*partSize)))}catch(e){meter.clear(i);throw e}meter.ack(i,data.byteLength);total+=data.byteLength;el('downprogress').value=Math.round(total/info.size*100);status('status',size(total)+' / '+size(info.size)+' · '+size(total/Math.max(.1,(performance.now()-started)/1000))+'/s');return data};
+   try{
+   if(info.encrypted){const reader=prefetchParts(info.parts,networkWindow(),i=>retryPart(fetchPart,i));try{const opened=await decryptTransport({size:info.size,parts:info.parts,partSize,secret,sink,getPart:i=>reader.read(i)});file=opened.file;name=opened.name}finally{await reader.close()}}
+   else{const parts=[];await parallelParts(info.parts,networkWindow(),async i=>{parts[i]=await fetchPart(i)},()=>{});if(total!==info.size)throw Error('File incomplete. Try again.');file=new Blob(parts,{type:'application/octet-stream'})}
    await request({action:'complete',code,password,grant},route).catch(()=>{})
+   }finally{meter.close()}
   }
   if(sink){if(file)await sink.write(file);await sink.close();sink=null;status('status','File saved successfully.','success')}
   else{const u=URL.createObjectURL(file),a=document.createElement('a');a.href=u;a.download=name||'file';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),60000);status('status',info.encrypted?'Decrypted file ready.':'Legacy download ready.','success')}

@@ -1,13 +1,13 @@
 import {purgeTransfer} from '../lib/purge-transfer.js';
 import {readFactor,factorVersion} from '../lib/admin-totp.js';
 import {keyConfigured,validFileKey,wrapFileKey,unwrapFileKey,accessGrant,validGrant} from '../lib/key-vault.js';
-import {uploadLimit,validUploadSize,ADMIN_LIMIT} from '../lib/admin-session.js';
+import {isAdmin,validUploadSize,configuredLimits} from '../lib/admin-session.js';
 import {MongoClient} from 'mongodb';
 import {createStorage} from '../lib/storage-router.js';
 import {CAPS,configured,providerOf,selectProvider,usagePipeline} from '../lib/storage-policy.js';
 const storage=createStorage();
 import {randomInt,randomBytes,randomUUID,createHash,scryptSync,timingSafeEqual} from 'node:crypto';
-import {validCode,expiry,safeName} from '../lib/validation.js';
+import {validCode,transferExpiry,safeName} from '../lib/validation.js';
 const PART=2500000,IDLE_MS=2*3600000,WRITE_LEASE_MS=120000;
 const validToken=t=>typeof t==='string'&&/^[a-f0-9]{64}$/.test(t);
 const uploadExpiry=()=>new Date(Date.now()+IDLE_MS);
@@ -15,14 +15,16 @@ const activeUpload=(code,token,now=new Date())=>({_id:code,version:3,ready:false
 const allocationReply=(t,token)=>({code:t._id,token,parts:t.parts,partSize:PART,expiresAt:t.expiresAt,provider:providerOf(t),shortCode:t.keyMode==='short',ready:t.ready===true});
 let conn;
 async function db(){conn ||= new MongoClient(process.env.MONGODB_URI,{serverSelectionTimeoutMS:8000}).connect().catch(e=>{conn=null;throw e});return (await conn).db('flashdrop')}
-async function roleLimit(req,d){if(!String(req.headers?.cookie||'').includes('fd_admin_v2='))return 100000000;try{return uploadLimit(req,process.env.ADMIN_PASSWORD,factorVersion(await readFactor(d||await db())))}catch{return 100000000}}
+async function roleLimit(req,d,settings){d ||= await db();settings ||= await d.collection('settings').findOne({_id:'global'});const limits=configuredLimits(settings);const admin=String(req.headers?.cookie||'').includes('fd_admin_v2=')&&isAdmin(req,process.env.ADMIN_PASSWORD,Date.now(),factorVersion(await readFactor(d)));return {admin,maxBytes:admin?limits.adminUploadBytes:limits.publicUploadBytes};}
 const digest=s=>createHash('sha256').update(s).digest('hex');
 const hash=(p,s)=>scryptSync(p,s,32).toString('hex');
 const authorized=(t,p)=>!t.passwordHash||timingSafeEqual(Buffer.from(t.passwordHash,'hex'),Buffer.from(hash(p,t.salt),'hex'));
 export default async function handler(req,res){
-res.setHeader('Cache-Control','no-store');if(req.method==='GET'){const maxBytes=await roleLimit(req);return res.json({maxBytes,admin:maxBytes===ADMIN_LIMIT,shortCodeEnabled:keyConfigured()})}if(req.method!=='POST')return res.status(405).json({error:'Method not allowed'});if(req.headers['sec-fetch-site']==='cross-site')return res.status(403).json({error:'Forbidden'});
+res.setHeader('Cache-Control','no-store');if(req.method==='GET'){try{return res.json({...await roleLimit(req),shortCodeEnabled:keyConfigured(),binaryParts:true})}catch{return res.status(503).json({error:'Upload settings unavailable'})}}if(req.method!=='POST')return res.status(405).json({error:'Method not allowed'});if(req.headers['sec-fetch-site']==='cross-site')return res.status(403).json({error:'Forbidden'});
 try{
-const b=req.body||{},p=b.password??'',action=b.action;
+const binary=String(req.headers['content-type']||'').split(';')[0].trim().toLowerCase()==='application/octet-stream';
+const b=binary?{action:'part',code:req.headers['x-fd-code'],token:req.headers['x-fd-token'],index:/^(0|[1-9][0-9]{0,2})$/.test(String(req.headers['x-fd-index']||''))?Number(req.headers['x-fd-index']):NaN}:req.body||{},p=b.password??'',action=b.action;
+if(binary&&(!Buffer.isBuffer(req.body)||req.body.length<1||req.body.length>PART))return res.status(400).json({error:'Invalid binary part'});
 if(typeof p!=='string'||p.length>128)return res.status(400).json({error:'Invalid password'});
 const d=await db(),c=d.collection('transfers'),ip=String(req.headers['x-real-ip']||req.socket?.remoteAddress||'unknown'),min=Math.floor(Date.now()/60000);
 const key=digest(ip)+':v3:'+min+':'+(action==='init'?'init':action==='part'?'upload':action==='chunk'?'download':'other');
@@ -36,12 +38,28 @@ if(!short&&b.fileKey!==undefined)return res.status(400).json({error:'Invalid key
 if(p)return res.status(400).json({error:'New transfers use a secure download code only'});
 if(b.encrypted!==true)return res.status(400).json({error:'Use the updated encrypted upload page'});
 const settings=await d.collection('settings').findOne({_id:'global'});if(settings?.paused)return res.status(503).json({error:'Uploads are temporarily paused'});
-const maxBytes=uploadLimit(req);if(!validUploadSize(b.size,maxBytes))return res.status(400).json({error:'Upload limit is '+(maxBytes/1000000)+' MB. Admin sign-in is required for larger transfers.'});
-let expiresAt;try{expiresAt=expiry(b.days)}catch(e){return res.status(400).json({error:e.message})}
-const available=configured();
-const health=await Promise.all(Object.keys(available).filter(p=>available[p]).map(async p=>[p,await storage.checkProvider(p)]));
-for(const [p,healthy] of health)available[p]=healthy;
-if(!Object.values(available).some(Boolean))return res.status(503).json({error:'No healthy storage provider is available'});
+const {maxBytes,admin}=await roleLimit(req,d,settings);if(!validUploadSize(b.size,maxBytes))return res.status(400).json({error:'Upload limit is '+(maxBytes/1000000)+' MB. Admin sign-in is required for larger transfers.'});
+let expiresAt;try{expiresAt=transferExpiry(b.days,admin)}catch(e){return res.status(400).json({error:e.message})}
+// Resume an existing reservation without requiring new capacity or a fresh probe.
+if(b.uploadToken){
+ const existing=await c.findOne({version:3,uploadHash:digest(b.uploadToken),expiresAt:{$gt:new Date()},deletePending:{$ne:true}});
+ if(existing){if(existing.size!==b.size||((existing.keyMode==='short')!==short)||short&&unwrapFileKey(existing.wrappedKey,existing._id,existing.prefix)!==b.fileKey)return res.status(409).json({error:'Upload token already belongs to another file'});return res.status(201).json(allocationReply(existing,b.uploadToken))}
+}
+const available=configured(process.env,settings);
+// Check only the highest-priority pool with sufficient capacity. A fallback pool
+// is probed only if needed; Box quota is queried only for a Box allocation.
+const candidateUsage=Object.fromEntries((await c.aggregate(usagePipeline()).toArray()).map(x=>[x._id,x.bytes]));
+let boxRemaining=null;
+for(;;){
+ const candidate=selectProvider(b.size,candidateUsage,available);
+ if(!candidate)return res.status(507).json({error:'No healthy storage with sufficient capacity'});
+ if(!await storage.checkProvider(candidate)){available[candidate]=false;continue}
+ if(candidate==='box'){try{boxRemaining=(await storage.boxQuota()).remaining}catch{available.box=false;continue}
+ if(!Number.isSafeInteger(boxRemaining)||boxRemaining-1000000000<(candidateUsage.box||0)+b.size){available.box=false;continue}}
+ // Never allocate a provider that was not probed, including after a concurrent reservation.
+ for(const key of Object.keys(available))if(key!==candidate)available[key]=false;
+ break;
+}
 const allocations=d.collection('settings'),owner=randomUUID(),stamp=new Date();
 let lock;
 try{lock=await allocations.findOneAndUpdate({_id:'storage-allocation',$or:[{leaseUntil:{$lte:stamp}},{leaseUntil:{$exists:false}}]},{$set:{owner,leaseUntil:new Date(Date.now()+30000)}},{upsert:true,returnDocument:'after'})}catch(e){if(e.code===11000)return res.status(503).json({error:'Storage allocation busy; try again'});throw e}
@@ -52,8 +70,10 @@ if(b.uploadToken){
  if(existing){if(existing.size!==b.size||((existing.keyMode==='short')!==short)||short&&unwrapFileKey(existing.wrappedKey,existing._id,existing.prefix)!==b.fileKey)return res.status(409).json({error:'Upload token already belongs to another file'});return res.status(201).json(allocationReply(existing,b.uploadToken))}
 }
 const used=Object.fromEntries((await c.aggregate(usagePipeline()).toArray()).map(x=>[x._id,x.bytes]));
+// Conservatively retain all Box reservations plus a 1 GB account safety margin.
+if(available.box&&(!Number.isSafeInteger(boxRemaining)||boxRemaining-1000000000<(used.box||0)+b.size))available.box=false;
 const provider=selectProvider(b.size,used,available);
-if(!provider)return res.status(507).json({error:'Connected storage capacity temporarily reached'});
+if(!provider)return res.status(409).json({error:'Storage allocation changed; retry'});
 const code=String(randomInt(1000000)).padStart(6,'0'),token=b.uploadToken||randomBytes(32).toString('hex'),salt=randomUUID(),prefix='v3/'+randomUUID(),parts=Math.ceil(b.size/PART);
 const wrapped=short?wrapFileKey(b.fileKey,code,prefix):null;
 try{await c.insertOne({_id:code,version:3,provider,encrypted:true,...(short?{keyMode:'short',wrappedKey:wrapped}:{}),name:'Encrypted file.fdv5',size:b.size,expiresAt,createdAt:new Date(),uploadExpiresAt:uploadExpiry(),prefix,parts,received:[],ready:false,uploadHash:digest(token),salt,passwordHash:p?hash(p,salt):null,downloads:0})}catch(e){if(e.code===11000)return res.status(409).json({error:'Retry transfer creation'});throw e}
@@ -82,8 +102,8 @@ if(action==='finish'){
  return res.json({code:t._id,expiresAt:t.expiresAt});
 }
 if(t.ready)return res.status(409).json({error:'Transfer already finalized'});
-if(!Number.isInteger(b.index)||b.index<0||b.index>=t.parts||typeof b.data!=='string'||b.data.length>3400000||!/^[A-Za-z0-9+/]*={0,2}$/.test(b.data))return res.status(400).json({error:'Invalid file part'});
-const data=Buffer.from(b.data,'base64'),expected=Math.min(PART,t.size-b.index*PART);
+if(!Number.isInteger(b.index)||b.index<0||b.index>=t.parts||(!binary&&(typeof b.data!=='string'||b.data.length>3400000||!/^[A-Za-z0-9+/]*={0,2}$/.test(b.data))))return res.status(400).json({error:'Invalid file part'});
+const data=binary?req.body:Buffer.from(b.data,'base64'),expected=Math.min(PART,t.size-b.index*PART);
 if(data.length!==expected)return res.status(400).json({error:'Invalid part size'});
 if(t.received.includes(b.index))return res.json({received:b.index});
 const writer=randomUUID(),filter={...activeUpload(b.code,b.token),prefix:t.prefix,received:{$ne:b.index},writers:{$not:{$elemMatch:{index:b.index,until:{$gt:now}}}}};

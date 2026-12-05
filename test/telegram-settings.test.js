@@ -1,0 +1,9 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {sealTelegram,openTelegram,validTelegram,saveTelegram,telegramStatus} from '../lib/telegram-settings.js';
+const env={FLASHDROP_KEY_WRAP_V1:'a'.repeat(64)};
+const input={token:'123456789:'+ 'a'.repeat(35),channelId:'-1001234567890',adminId:'123456789'};
+test('Telegram credential encryption and authentication',()=>{const s=sealTelegram(input.token,env);assert.notEqual(s.data,input.token);assert.equal(openTelegram(s,env),input.token);assert.throws(()=>openTelegram({...s,tag:'0'.repeat(32)},env));assert.throws(()=>openTelegram(s,{FLASHDROP_KEY_WRAP_V1:'b'.repeat(64)}))});
+test('Telegram input validation rejects invalid channel and token',()=>{assert.ok(validTelegram(input));assert.ok(!validTelegram({...input,channelId:'@public'}));assert.ok(!validTelegram({...input,token:'bad'}))});
+test('save verifies private channel and permissions, stores encrypted token and disables activation',async()=>{let row;const db={collection:()=>({updateOne:async(q,u)=>{row=u.$set},findOne:async()=>row})};const request=async(url)=>({ok:true,json:async()=>({ok:true,result:url.endsWith('getMe')?{id:123456789,username:'test_bot'}:url.endsWith('getChat')?{id:-1001234567890,type:'channel'}:{status:'administrator',can_post_messages:true,can_delete_messages:true}})});const j=await saveTelegram(db,input,{env,request});assert.equal(j.enabled,false);assert.equal(j.backupEnabled,false);assert.equal(openTelegram(row.token,env),input.token);assert.equal((await telegramStatus(db)).token,undefined)});
+test('public channel is rejected before save',async()=>{const db={collection:()=>{throw Error('Unexpected DB write')}};const request=async(url)=>({ok:true,json:async()=>({ok:true,result:url.endsWith('getMe')?{id:123456789,username:'test_bot'}:{id:-1001234567890,type:'channel',username:'public'}})});await assert.rejects(saveTelegram(db,input,{env,request}),/Private channel required/)});
