@@ -10,9 +10,9 @@ const hash=(p,s)=>scryptSync(p,s,32).toString('hex');
 async function database(){connection ||= new MongoClient(process.env.MONGODB_URI,{serverSelectionTimeoutMS:8000}).connect().catch(e=>{connection=null;throw e});return (await connection).db('flashdrop')}
 export default async function handler(req,res){
  res.setHeader('Cache-Control','no-store');
- if(req.method==='GET')return res.json({enabled:enabled(),maxBytes:100000000});
+ if(req.method==='GET')return res.json({enabled:false,maxBytes:100000000});
  if(req.method!=='POST')return res.status(405).json({error:'Method not allowed'});
- if(!enabled())return res.status(503).json({error:'Drive storage is not enabled'});
+ if(req.body?.action==='init')return res.status(410).json({error:'Google Drive is retired for new uploads'});if(!driveConfigured())return res.status(503).json({error:'Legacy Drive storage is not configured'});
  try{
  const b=req.body||{},p=b.password??'',action=b.action;
  if(typeof p!=='string'||p.length>128)return res.status(400).json({error:'Invalid password'});
