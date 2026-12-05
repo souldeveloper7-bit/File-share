@@ -63,8 +63,9 @@ if(action==='boxConnect'){
  res.setHeader('Set-Cookie','fd_box_oauth='+browser+'; Path=/api/box-callback; Max-Age=600; HttpOnly; Secure; SameSite=Lax');
  return res.json({url});
 }
+if(action==='boxUploads'){if(typeof b.enabled!=='boolean')return res.status(400).json({error:'Invalid setting'});if(b.enabled){if(!boxConfigured())return res.status(503).json({error:'Box configuration incomplete'});try{const quota=await storage.boxQuota();if(!Number.isSafeInteger(quota.remaining)||quota.remaining<=1000000000||!await storage.checkProvider('box',{force:true}))throw Error('Health failed')}catch{return res.status(503).json({error:'Box authorization, quota or read/write/delete check failed. Uploads not enabled.'})}}await d.collection('settings').updateOne({_id:'global'},{$set:{boxUploadsEnabled:b.enabled}},{upsert:true});return res.json({ok:true})}
 if(action==='health'){
- const enabled=configured(),checks=await Promise.all(ACTIVE_POOLS.map(async p=>({id:p,configured:enabled[p],healthy:enabled[p]?await storage.checkProvider(p,{force:true}):null})));
+ const enabled=configured(process.env,await d.collection('settings').findOne({_id:'global'})),checks=await Promise.all(ACTIVE_POOLS.map(async p=>({id:p,configured:enabled[p],healthy:enabled[p]?await storage.checkProvider(p,{force:true}):null})));
  return res.json({checks,checkedAt:new Date()});
 }
 if(action==='list'){
@@ -87,12 +88,12 @@ c.aggregate([{$group:{_id:null,total:{$sum:1},active:{$sum:{$cond:[{$and:['$read
 d.collection('settings').findOne({_id:'global'})]);
 const providers=await c.aggregate(usagePipeline()).toArray();
 const used=Object.fromEntries(providers.map(p=>[p._id,p.bytes]));
-const enabled=configured();
+const enabled=configured(process.env,settings);
 const storagePools=ACTIVE_POOLS.map(id=>({id,label:LABELS[id],enabled:enabled[id],limit:CAPS[id],reserved:used[id]||0,free:enabled[id]?Math.max(0,CAPS[id]-(used[id]||0)):null,files:providers.find(p=>p._id===id)?.files||0}));
 const blobReservation=used.blob||0;
 let quota=null,driveStatus='retired';
 const boxAuthRow=await d.collection('box_auth').findOne({_id:'box-storage-01'},{projection:{_id:1,authError:1,'tokens.v':1}});const boxStatus=!boxConfigured()?'Configuration incomplete':!boxAuthRow?.tokens?'Authorization required':boxAuthRow.authError?'Reauthorization required':enabled.box?'Authorized; health not checked':'Authorized; uploads disabled';
-return res.json({providers,storagePools,quota,driveStatus,boxStatus,blobLimit:CAPS.blob,blobReservation,blobFree:Math.max(0,CAPS.blob-blobReservation),rows,total,stats:stats[0]||{total:0,active:0,expired:0,bytes:0,downloads:0},paused:!!settings?.paused,...configuredLimits(settings),page,totpEnabled:!!factor?.enabled,recoveryRemaining:factor?.enabled?(factor.recoveryHashes||[]).length:0});
+return res.json({providers,storagePools,quota,driveStatus,boxStatus,boxUploadsEnabled:enabled.box,blobLimit:CAPS.blob,blobReservation,blobFree:Math.max(0,CAPS.blob-blobReservation),rows,total,stats:stats[0]||{total:0,active:0,expired:0,bytes:0,downloads:0},paused:!!settings?.paused,...configuredLimits(settings),page,totpEnabled:!!factor?.enabled,recoveryRemaining:factor?.enabled?(factor.recoveryHashes||[]).length:0});
 }
 if(action==='telegramNavigation'){try{return res.json(await setTelegramNavigation(d,b.enabled))}catch{return res.status(400).json({error:'Telegram webhook setup failed. Check the bot configuration.'})}}
 if(action==='telegramStatus')return res.json(await telegramStatus(d));
