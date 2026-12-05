@@ -36,12 +36,14 @@ if(!short&&b.fileKey!==undefined)return res.status(400).json({error:'Invalid key
 if(p)return res.status(400).json({error:'New transfers use a secure download code only'});
 if(b.encrypted!==true)return res.status(400).json({error:'Use the updated encrypted upload page'});
 const settings=await d.collection('settings').findOne({_id:'global'});if(settings?.paused)return res.status(503).json({error:'Uploads are temporarily paused'});
-const maxBytes=uploadLimit(req);if(!validUploadSize(b.size,maxBytes))return res.status(400).json({error:'Upload limit is '+(maxBytes/1000000)+' MB. Admin sign-in is required for larger transfers.'});
+const maxBytes=await roleLimit(req,d);if(!validUploadSize(b.size,maxBytes))return res.status(400).json({error:'Upload limit is '+(maxBytes/1000000)+' MB. Admin sign-in is required for larger transfers.'});
 let expiresAt;try{expiresAt=expiry(b.days)}catch(e){return res.status(400).json({error:e.message})}
 const available=configured();
 const health=await Promise.all(Object.keys(available).filter(p=>available[p]).map(async p=>[p,await storage.checkProvider(p)]));
 for(const [p,healthy] of health)available[p]=healthy;
 if(!Object.values(available).some(Boolean))return res.status(503).json({error:'No healthy storage provider is available'});
+let boxRemaining=null;
+if(available.box){try{boxRemaining=(await storage.boxQuota()).remaining}catch{available.box=false}}
 const allocations=d.collection('settings'),owner=randomUUID(),stamp=new Date();
 let lock;
 try{lock=await allocations.findOneAndUpdate({_id:'storage-allocation',$or:[{leaseUntil:{$lte:stamp}},{leaseUntil:{$exists:false}}]},{$set:{owner,leaseUntil:new Date(Date.now()+30000)}},{upsert:true,returnDocument:'after'})}catch(e){if(e.code===11000)return res.status(503).json({error:'Storage allocation busy; try again'});throw e}
@@ -52,6 +54,8 @@ if(b.uploadToken){
  if(existing){if(existing.size!==b.size||((existing.keyMode==='short')!==short)||short&&unwrapFileKey(existing.wrappedKey,existing._id,existing.prefix)!==b.fileKey)return res.status(409).json({error:'Upload token already belongs to another file'});return res.status(201).json(allocationReply(existing,b.uploadToken))}
 }
 const used=Object.fromEntries((await c.aggregate(usagePipeline()).toArray()).map(x=>[x._id,x.bytes]));
+// Conservatively retain all Box reservations plus a 1 GB account safety margin.
+if(available.box&&(!Number.isSafeInteger(boxRemaining)||boxRemaining-1000000000<(used.box||0)+b.size))available.box=false;
 const provider=selectProvider(b.size,used,available);
 if(!provider)return res.status(507).json({error:'Connected storage capacity temporarily reached'});
 const code=String(randomInt(1000000)).padStart(6,'0'),token=b.uploadToken||randomBytes(32).toString('hex'),salt=randomUUID(),prefix='v3/'+randomUUID(),parts=Math.ceil(b.size/PART);
