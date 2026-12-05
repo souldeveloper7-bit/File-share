@@ -11,12 +11,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f8cfd8d7db7f886dbb2d9d031a29ac0c4dc4a7ea
+          ref: d2b9da422687aefc4e4dd2398f3ca22ff386cb25
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Benchmark 5 MB with Turbo parallel engine
+      - name: Benchmark V8 binary transport
         run: |
           node --input-type=module <<'NODE'
           import {randomBytes,createHash} from 'node:crypto';
@@ -36,7 +36,7 @@ jobs:
             t=performance.now();a=await (await post({action:'init',encrypted:true,size:payloadSize,days:1,keyMode:'short',fileKey:sealed.secret,uploadToken:randomBytes(32).toString('hex')})).json();
             console.log('INIT_MS',elapsed(t),'PROVIDER',a.provider);
             t=performance.now();
-            await uploadWindow({job:{next:0,init:a},received:new Set(),window:4,readPart:i=>sealed.read(Math.min(a.partSize,payloadSize-i*a.partSize)),sendPart:async(i,blob)=>{await (await post({action:'part',code:a.code,token:a.token,index:i,data:Buffer.from(await blob.arrayBuffer()).toString('base64')})).json()}});
+            await uploadWindow({job:{next:0,init:a},received:new Set(),window:4,readPart:i=>sealed.read(Math.min(a.partSize,payloadSize-i*a.partSize)),sendPart:async(i,blob)=>{const r=await fetch(base,{method:'POST',headers:{'Content-Type':'application/octet-stream','X-FD-Code':a.code,'X-FD-Token':a.token,'X-FD-Index':String(i)},body:blob,signal:AbortSignal.timeout(60000)});if(!r.ok)throw Error('Binary upload HTTP '+r.status);await r.json()}});
             console.log('UPLOAD_MS',elapsed(t),'BYTES',bytes.length);
             t=performance.now();await (await post({action:'finish',code:a.code,token:a.token})).json();finished=true;console.log('FINISH_MS',elapsed(t));
             t=performance.now();const info=await (await post({action:'info',code:a.code})).json();console.log('INFO_MS',elapsed(t));
