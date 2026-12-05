@@ -4,9 +4,10 @@ import {issueAdminSession,isAdmin,setAdminCookie} from '../lib/admin-session.js'
 import {createDrive,driveConfigured} from '../lib/drive.js';
 const drive=createDrive();
 import {MongoClient} from 'mongodb';
+import {createBoxAuth,boxConfigured} from '../lib/box-auth.js';
 import {createStorage} from '../lib/storage-router.js';
 import {CAPS,LABELS,configured,providerOf,usagePipeline} from '../lib/storage-policy.js';
-const storage=createStorage();
+const storage=createStorage(),boxAuth=createBoxAuth();
 import {createHash,createHmac,randomBytes,timingSafeEqual} from 'node:crypto';
 let conn;
 async function db(){conn ||= new MongoClient(process.env.MONGODB_URI,{serverSelectionTimeoutMS:8000}).connect().catch(e=>{conn=null;throw e});return (await conn).db('flashdrop')}
@@ -55,6 +56,12 @@ if(['totpBegin','totpEnable','totpDisable'].includes(action)){
  if(!r.modifiedCount)return res.status(409).json({error:'Authenticator settings changed'});
  setAdminCookie(res,'',0);return res.json({ok:true,enabled:false});
 }
+if(action==='boxConnect'){
+ if(!boxConfigured())return res.status(503).json({error:'Box configuration incomplete'});
+ const {url,browser}=await boxAuth.begin();
+ res.setHeader('Set-Cookie','fd_box_oauth='+browser+'; Path=/api/box-callback; Max-Age=600; HttpOnly; Secure; SameSite=Lax');
+ return res.json({url});
+}
 if(action==='health'){
  const enabled=configured(),checks=await Promise.all(Object.keys(enabled).map(async p=>({id:p,configured:enabled[p],healthy:enabled[p]?await storage.checkProvider(p,{force:true}):null})));
  return res.json({checks,checkedAt:new Date()});
@@ -63,7 +70,7 @@ if(action==='list'){
 const now=new Date(),page=Number.isInteger(b.page)?Math.min(Math.max(0,b.page),10000):0,match={};
 if(b.provider==='drive')match.version=4;
 if(b.provider==='blob'){match.version={$ne:4};match.provider={$in:[null,'blob']};}
-if(['r2','supabase','b2'].includes(b.provider))match.provider=b.provider;
+if(['r2','supabase','b2','box'].includes(b.provider))match.provider=b.provider;
 if(typeof b.search==='string'&&b.search.trim()){
  const term=b.search.trim().slice(0,100);
  match.$or=[{_id:term},{$expr:{$gte:[{$indexOfCP:[{$toLower:{$ifNull:['$name','']}},{$literal:term.toLowerCase()}]},0]}}];
