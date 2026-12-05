@@ -40,10 +40,12 @@ function transferXHR(path,body,headers,onProgress,upload=false){
  });
 }
 function liveMeter(id,total,initial=0){
- const node=el(id),inflight=new Map();let done=initial,last=initial,lastAt=performance.now(),speed=0;const started=lastAt;
- const draw=()=>{const now=performance.now(),n=Math.min(total,done+[...inflight.values()].reduce((a,b)=>a+b,0)),dt=(now-lastAt)/1000;if(dt>=.25){const instant=Math.max(0,(n-last)/dt);speed=speed*.55+instant*.45;last=n;lastAt=now}
+ const node=el(id),inflight=new Map();let done=initial;const started=performance.now(),samples=[{at:started,bytes:initial}];
+ const draw=()=>{const now=performance.now(),n=Math.min(total,done+[...inflight.values()].reduce((a,b)=>a+b,0));
+ if(now-samples.at(-1).at>=250){samples.push({at:now,bytes:n});while(samples.length>2&&samples[1].at<=now-5000)samples.shift()}
+ const base=samples[0],speed=Math.max(0,(n-base.bytes)/Math.max(.25,(now-base.at)/1000)),average=Math.max(0,(done-initial)/Math.max(.25,(now-started)/1000));
  const eta=speed>1?Math.ceil((total-n)/speed):null;
- node.textContent=size(n)+' / '+size(total)+' · '+(100*n/total).toFixed(1)+'% | '+(speed*8/1000000).toFixed(2)+' Mbps · '+size(speed)+'/s | ETA '+(eta===null?'—':eta+'s')+' · '+Math.floor((now-started)/1000)+'s elapsed';};
+ node.textContent=size(n)+' / '+size(total)+' · '+(100*n/total).toFixed(1)+'% | '+(speed*8/1000000).toFixed(2)+' Mbps · '+size(speed)+'/s (5s avg) | Confirmed avg '+(average*8/1000000).toFixed(2)+' Mbps | ETA '+(eta===null?'—':eta+'s')+' · '+Math.floor((now-started)/1000)+'s elapsed';};
  node.hidden=false;draw();const timer=setInterval(draw,350);
  return {set(i,n,max){inflight.set(i,Math.min(max,Math.max(0,n)));draw()},clear(i){inflight.delete(i)},ack(i,n){inflight.delete(i);done+=n;draw()},close(){clearInterval(timer);draw();node.hidden=true}};
 }
@@ -188,7 +190,7 @@ el('receive').onsubmit=async e=>{
    const fetchPart=async i=>{let data;try{data=await transferXHR(route,JSON.stringify({action:'chunk',code,password,grant,index:i}),{'Content-Type':'application/json'},n=>meter.set(i,n,Math.min(partSize,info.size-i*partSize)))}catch(e){meter.clear(i);throw e}meter.ack(i,data.byteLength);total+=data.byteLength;el('downprogress').value=Math.round(total/info.size*100);status('status',size(total)+' / '+size(info.size)+' · '+size(total/Math.max(.1,(performance.now()-started)/1000))+'/s');return data};
    try{
    if(info.encrypted){const reader=prefetchParts(info.parts,networkWindow(),i=>retryPart(fetchPart,i));try{const opened=await decryptTransport({size:info.size,parts:info.parts,partSize,secret,sink,getPart:i=>reader.read(i)});file=opened.file;name=opened.name}finally{await reader.close()}}
-   else{const parts=[];await parallelParts(info.parts,3,async i=>{parts[i]=await fetchPart(i)},()=>{});if(total!==info.size)throw Error('File incomplete. Try again.');file=new Blob(parts,{type:'application/octet-stream'})}
+   else{const parts=[];await parallelParts(info.parts,networkWindow(),async i=>{parts[i]=await fetchPart(i)},()=>{});if(total!==info.size)throw Error('File incomplete. Try again.');file=new Blob(parts,{type:'application/octet-stream'})}
    await request({action:'complete',code,password,grant},route).catch(()=>{})
    }finally{meter.close()}
   }
