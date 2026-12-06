@@ -39,15 +39,38 @@ function transferXHR(path,body,headers,onProgress,upload=false){
   x.onerror=()=>reject(Error('Network interrupted'));x.ontimeout=()=>reject(Error('Transfer timed out'));x.onabort=()=>reject(Error('Transfer interrupted'));x.send(body);
  });
 }
+// Presentation only. Never synthesize transfer measurements or change protocol settings.
+const gaugeState=new Map();
+function renderTelemetry(state){
+ gaugeState.set(state.mode,state);
+ const wanted=el('receivetab').getAttribute('aria-selected')==='true'?'DOWNLOAD':'UPLOAD';
+ const t=gaugeState.get(wanted)||[...gaugeState.values()].at(-1);if(!t)return;
+ const mbps=t.speed*8/1000000,pct=Math.min(100,t.bytes/t.total*100),scale=[25,50,100,250,500,1000,2500,5000,10000].find(x=>x>=mbps)||Math.ceil(mbps/10000)*10000;
+ const arc=Math.min(100,mbps/scale*100);
+ el('gaugemode').textContent=t.mode;el('gaugevalue').textContent=mbps.toFixed(2);el('gaugescale').textContent=scale;
+ el('gaugearc').setAttribute('stroke-dasharray',arc+' 100');el('gaugeneedle').setAttribute('transform','rotate('+(arc*1.8)+' 120 126)');
+ el('gaugethroughput').textContent=(t.speed/1000000).toFixed(2)+' MB/s';el('gaugeconnections').textContent=t.window;
+ el('gaugeeta').textContent=t.eta===null?'—':t.eta+'s';el('gaugeconfirmed').textContent=(t.average*8/1000000).toFixed(2)+' Mbps';
+ el('gaugebytes').textContent=size(t.bytes)+' / '+size(t.total);el('gaugepercent').textContent=pct.toFixed(1)+'%';el('gaugeprogress').value=pct;
+ el('gaugestatus').textContent='5-second rolling speed · '+size(t.done)+' confirmed'+(t.bytes>=t.total&&t.done<t.total?' · Awaiting storage confirmation':'');
+}
+function finishTelemetry(mode){
+ gaugeState.delete(mode);if(gaugeState.size){renderTelemetry([...gaugeState.values()].at(-1));return}
+ el('gaugemode').textContent='STANDBY';el('gaugevalue').textContent='0.00';el('gaugescale').textContent='100';
+ el('gaugearc').setAttribute('stroke-dasharray','0 100');el('gaugeneedle').removeAttribute('transform');
+ el('gaugethroughput').textContent='0.00 MB/s';el('gaugeconnections').textContent='—';el('gaugeeta').textContent='—';el('gaugeconfirmed').textContent='0.00 Mbps';el('gaugebytes').textContent='No active transfer';el('gaugepercent').textContent='0%';el('gaugeprogress').value=0;el('gaugestatus').textContent='Ready to send or receive. Speed is measured, never simulated.';
+}
+document.querySelectorAll('[data-deck-mode]').forEach(a=>a.addEventListener('click',()=>{const mode=a.dataset.deckMode;el(mode==='receive'?'receivetab':'sendtab').click();if(mode==='text')el('quickshare').open=true;}));
 function liveMeter(id,total,initial=0){
- const node=el(id),inflight=new Map();let done=initial;const started=performance.now(),samples=[{at:started,bytes:initial}];
+ const node=el(id),inflight=new Map();const dashboardMode=id==='uplive'?'UPLOAD':'DOWNLOAD';let closed=false;let done=initial;const started=performance.now(),samples=[{at:started,bytes:initial}];
  const draw=()=>{const now=performance.now(),n=Math.min(total,done+[...inflight.values()].reduce((a,b)=>a+b,0));
  if(now-samples.at(-1).at>=250){samples.push({at:now,bytes:n});while(samples.length>2&&samples[1].at<=now-5000)samples.shift()}
  const base=samples[0],speed=Math.max(0,(n-base.bytes)/Math.max(.25,(now-base.at)/1000)),average=Math.max(0,(done-initial)/Math.max(.25,(now-started)/1000));
  const eta=speed>1?Math.ceil((total-n)/speed):null;
+ if(!closed)renderTelemetry({mode:dashboardMode,bytes:n,total,speed,average,eta,done,window:networkWindow()});
  node.textContent=size(n)+' / '+size(total)+' · '+(100*n/total).toFixed(1)+'% | '+(speed*8/1000000).toFixed(2)+' Mbps · '+size(speed)+'/s (5s avg) | Confirmed avg '+(average*8/1000000).toFixed(2)+' Mbps | ETA '+(eta===null?'—':eta+'s')+' · '+Math.floor((now-started)/1000)+'s elapsed';};
  node.hidden=false;draw();const timer=setInterval(draw,350);
- return {set(i,n,max){inflight.set(i,Math.min(max,Math.max(0,n)));draw()},clear(i){inflight.delete(i)},ack(i,n){inflight.delete(i);done+=n;draw()},close(){clearInterval(timer);draw();node.hidden=true}};
+ return {set(i,n,max){inflight.set(i,Math.min(max,Math.max(0,n)));draw()},clear(i){inflight.delete(i)},ack(i,n){inflight.delete(i);done+=n;draw()},close(){clearInterval(timer);draw();closed=true;node.hidden=true;finishTelemetry(dashboardMode)}};
 }
 let paused=false;
 const pauseButton=document.createElement('button');pauseButton.type='button';pauseButton.textContent='Pause transfer';pauseButton.hidden=true;el('progress').after(pauseButton);
