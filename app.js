@@ -82,11 +82,15 @@ async function wait(ms,stop){for(let n=0;n<ms;n+=250){assertRunning(stop);await 
 async function retryPart(work,i,canPause=false,stop=()=>false,retry409=false,controller=null){
  for(let attempt=0;;attempt++){assertRunning(stop);while(canPause&&paused)await wait(250,stop);try{const result=await work(i);controller?.ack();return result}catch(e){if(attempt>=3||(e.status>=400&&e.status<500&&e.status!==429&&!(retry409&&e.status===409)))throw e;controller?.failure();await wait(e.status===429?Math.min(65,e.retryAfter+1)*1000:e.status===409?2000:800*2**attempt,stop)}}
 }
-async function parallelParts(count,concurrency,work,progress,canPause=false,stop=()=>false){
- let next=0,done=0,failure=null;
- const run=async()=>{while(!failure&&!stop()&&next<count){const i=next++;try{await retryPart(work,i,canPause,()=>!!failure||stop(),canPause);progress(++done,i)}catch(e){failure??=e;return}}};
- await Promise.all(Array.from({length:Math.min(count,concurrency)},run));
- if(failure)throw failure;assertRunning(stop);
+async function parallelParts(count,concurrency,work,progress,canPause=false,stop=()=>false,controller=null){
+ let next=0,done=0,failure=null;const active=new Map();
+ const capacity=()=>controller?controller.limit:concurrency;
+ function launch(i){const task=retryPart(work,i,canPause,()=>!!failure||stop(),canPause,controller).then(()=>progress(++done,i)).catch(e=>{failure??=e}).finally(()=>active.delete(i));active.set(i,task)}
+ while(!failure&&!stop()&&(next<count||active.size)){
+  while(!failure&&!stop()&&next<count&&active.size<capacity())launch(next++);
+  if(active.size)await Promise.race(active.values());else break;
+ }
+ await Promise.all(active.values());if(failure)throw failure;assertRunning(stop);
 }
 async function encode(blob){const bytes=new Uint8Array(await blob.arrayBuffer());let raw='';for(let i=0;i<bytes.length;i+=8192)raw+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(raw)}
 function token(){return Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('')}
@@ -149,7 +153,7 @@ async function sendJob(j){
  try{
  if(j.staged){
   const missing=Array.from({length:j.init.parts},(_,i)=>i).filter(i=>!received.has(i));
-  await parallelParts(missing.length,networkWindow(),async i=>send(missing[i],await getPart(j.db,j.id,missing[i])),(_,i)=>progress(Math.min(partSize,j.size-missing[i]*partSize)),true,stopped);
+  await parallelParts(missing.length,networkWindow(),async i=>send(missing[i],await getPart(j.db,j.id,missing[i])),(_,i)=>progress(Math.min(partSize,j.size-missing[i]*partSize)),true,stopped,controller);
  }else{
   await uploadWindow({job:j,received,window:()=>controller.limit,readPart:i=>j.source.read(Math.min(partSize,j.size-i*partSize)),sendPart:(i,blob)=>retryPart(()=>send(i,blob),i,true,stopped,true,controller),onAck:i=>progress(Math.min(partSize,j.size-i*partSize)),beforeRead:async()=>{assertRunning(stopped);while(paused)await wait(250,stopped)}});
  }
@@ -213,7 +217,7 @@ el('receive').onsubmit=async e=>{
    const fetchPart=async i=>{let data;try{data=await transferXHR(route,JSON.stringify({action:'chunk',code,password,grant,index:i}),{'Content-Type':'application/json'},n=>meter.set(i,n,Math.min(partSize,info.size-i*partSize)))}catch(e){meter.clear(i);throw e}meter.ack(i,data.byteLength);total+=data.byteLength;el('downprogress').value=Math.round(total/info.size*100);status('status',size(total)+' / '+size(info.size)+' · '+size(total/Math.max(.1,(performance.now()-started)/1000))+'/s');return data};
    try{
    if(info.encrypted){const reader=prefetchParts(info.parts,()=>controller.limit,i=>retryPart(fetchPart,i,false,()=>false,false,controller));try{const opened=await decryptTransport({size:info.size,parts:info.parts,partSize,secret,sink,getPart:i=>reader.read(i)});file=opened.file;name=opened.name}finally{await reader.close()}}
-   else{const parts=[];await parallelParts(info.parts,networkWindow(),async i=>{parts[i]=await fetchPart(i)},()=>{});if(total!==info.size)throw Error('File incomplete. Try again.');file=new Blob(parts,{type:'application/octet-stream'})}
+   else{const parts=[];await parallelParts(info.parts,networkWindow(),async i=>{parts[i]=await fetchPart(i)},()=>{},false,()=>false,controller);if(total!==info.size)throw Error('File incomplete. Try again.');file=new Blob(parts,{type:'application/octet-stream'})}
    await request({action:'complete',code,password,grant},route).catch(()=>{})
    }finally{meter.close()}
   }
