@@ -114,10 +114,10 @@ if(!locked.modifiedCount){
  res.setHeader('Retry-After','2');return res.status(409).json({error:'Chunk busy or upload cancelled'});
 }
 try{
- await storage.write(providerOf(t),t.prefix+'/'+b.index,data);
+ const storageStarted=performance.now();await storage.write(providerOf(t),t.prefix+'/'+b.index,data);const storageMs=performance.now()-storageStarted;
  const saved=await c.updateOne({...activeUpload(b.code,b.token),prefix:t.prefix},{$addToSet:{received:b.index},$set:{uploadExpiresAt:uploadExpiry()}});
  if(!saved.matchedCount)return res.status(410).json({error:'Upload cancelled or expired'});
- return res.json({received:b.index});
+ res.setHeader('Server-Timing','storage;dur='+storageMs.toFixed(2));return res.json({received:b.index});
 }finally{await c.updateOne({...base,prefix:t.prefix},{$pull:{writers:{id:writer}}})}
 }
 // Limit code redemption across IPs as well as per IP; no key is returned for pending or expired files.
@@ -134,7 +134,7 @@ return res.json({name:t.name,size:t.size??null,parts:t.parts??1,legacy:!([3,4].i
 if(t.keyMode==='short'&&!validGrant(b.grant,t._id,t.prefix))return res.status(403).json({error:'Retrieve the transfer using its code first'});
 if(action==='chunk'){
 if(t.version!==3||!Number.isInteger(b.index)||b.index<0||b.index>=t.parts)return res.status(400).json({error:'Invalid part'});
-const blob=await storage.read(providerOf(t),t.prefix+'/'+b.index);if(!blob)return res.status(404).json({error:'File unavailable'});
+const storageStarted=performance.now();const blob=await storage.read(providerOf(t),t.prefix+'/'+b.index);res.setHeader('Server-Timing','storage;dur='+(performance.now()-storageStarted).toFixed(2));if(!blob)return res.status(404).json({error:'File unavailable'});
 res.setHeader('Content-Type','application/octet-stream');res.setHeader('X-Content-Type-Options','nosniff');return res.status(200).send(blob);
 }
 if(action==='complete'){await c.updateOne({_id:t._id},{$inc:{downloads:1}});return res.json({ok:true})}
