@@ -1,7 +1,7 @@
 const el=id=>document.getElementById(id);let page=0,paused=false,search='';
 function status(s){el('status').textContent=s}
 async function call(body){const r=await fetch('/api/admin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store',credentials:'same-origin',signal:AbortSignal.timeout(30000)});const j=await r.json().catch(()=>({}));if(!r.ok){const e=Error(j.error||'Request failed');e.status=r.status;throw e}return j}
-function show(on){el('login').hidden=on;el('dashboard').hidden=!on;if(!on)clearFactor()}
+function show(on){el('login').hidden=on;el('dashboard').hidden=!on;if(!on){clearFactor();el('analyticsstats').replaceChildren();el('analyticsstatus').textContent=''}}
 function clearFactor(){for(const id of ['factorpassword','factorotp','factorkey','factorrecovery'])el(id).value='';el('factorsetup').hidden=true;el('factorenable').hidden=true;el('factorconfirm').hidden=true;}
 function renderFactor(j){const enabled=j.totpEnabled===true;el('factorstate').textContent=enabled?'Enabled · '+j.recoveryRemaining+' unused recovery codes':'Not enabled — set up an authenticator to protect your admin account.';el('factorbegin').hidden=enabled;el('factordisable').hidden=!enabled;el('factorconfirm').hidden=!enabled&&el('factorsetup').hidden;}
 function stat(label,n){const d=document.createElement('div');d.className='stat';const s=document.createElement('strong'),l=document.createElement('small');s.textContent=n;l.textContent=label;d.append(s,l);return d}
@@ -42,3 +42,5 @@ el('telegramenable').onclick=()=>telegramNavigation(true);el('telegramdisable').
 
 async function setBoxUploads(enabled){const buttons=[el('boxenable'),el('boxdisable')];buttons.forEach(b=>b.disabled=true);try{await call({action:'boxUploads',enabled});await load();status(enabled?'Box read/write/delete and quota checks passed. Uploads enabled.':'Box uploads disabled. Existing files retained.')}catch(e){status(e.message)}finally{buttons.forEach(b=>b.disabled=false)}}
 el('boxenable').onclick=()=>setBoxUploads(true);el('boxdisable').onclick=()=>setBoxUploads(false);
+
+el('analyticsrefresh').onclick=async()=>{const b=el('analyticsrefresh');b.disabled=true;try{const r=await call({action:'analytics'}),m=r.metrics;el('analyticsstats').replaceChildren(stat('Pending uploads',m.pending),stat('Cleanup pending',m.cleanup),stat('Created in 7 days',m.created7),stat('Created in 30 days',m.created30),stat('Reserved in 7 days',fmt(m.bytes7)),stat('Reserved in 30 days',fmt(m.bytes30)));el('analyticsstatus').textContent='Snapshot: '+new Date(r.asOf).toLocaleString()+' · retained records only';}catch(e){el('analyticsstats').replaceChildren();el('analyticsstatus').textContent=e.message}finally{b.disabled=false}};
