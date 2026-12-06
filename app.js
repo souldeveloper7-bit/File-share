@@ -32,14 +32,15 @@ async function request(body,path='/api/v3'){const r=await fetch(path,{method:'PO
 const mobile=Boolean(navigator.userAgentData?.mobile||/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent));
 const selectedMode=()=>el('performance-mode').value;
 const networkWindow=()=>deviceLimit({mode:selectedMode(),saveData:navigator.connection?.saveData,effectiveType:navigator.connection?.effectiveType,deviceMemory:navigator.deviceMemory,hardwareConcurrency:navigator.hardwareConcurrency,mobile});
-const acquireChunk=requestBudget();
-function showMode(){el('modecap').textContent='Device request ceiling: '+networkWindow()+' (global maximum 64). Browser sockets may differ.'}
+const acquireUpload=requestBudget(),acquireDownload=requestBudget();
+function showMode(){el('modecap').textContent='Stable device request ceiling: '+networkWindow()+' (global maximum 64). Browser sockets may differ.'}
 try{const saved=localStorage.getItem('flashdrop.performance');if(['eco','normal','turbo','hyper','extreme','auto'].includes(saved))el('performance-mode').value=saved}catch{}
 el('performance-mode').onchange=()=>{try{localStorage.setItem('flashdrop.performance',selectedMode())}catch{}showMode()};showMode();
 // XHR exposes actual in-flight byte progress, including before a chunk is acknowledged.
 async function transferXHR(path,body,headers,onProgress,upload=false,controller=null,meter=null,index=null){
- while(controller&&performance.now()<controller.waitUntil)await wait(Math.min(250,controller.waitUntil-performance.now()),upload?stopped:()=>false);
- await acquireChunk(upload?stopped:()=>false);while(controller&&performance.now()<controller.waitUntil)await wait(Math.min(250,controller.waitUntil-performance.now()),upload?stopped:()=>false);if(upload)assertRunning(stopped);const started=performance.now();meter?.begin(index);
+ const stop=upload?stopped:()=>false;
+ await (upload?acquireUpload:acquireDownload)(stop,{paced:meter?.large===true,ready:()=>!(upload&&paused)&&(!controller||performance.now()>=controller.waitUntil),onWait:on=>controller?.setPacing(on)});
+ if(upload)assertRunning(stopped);const started=performance.now();meter?.begin(index);
  return new Promise((resolve,reject)=>{
   const x=new XMLHttpRequest();x.open('POST',path);x.timeout=60000;x.responseType='arraybuffer';
   for(const [k,v] of Object.entries(headers))x.setRequestHeader(k,v);
@@ -79,7 +80,7 @@ function liveMeter(id,total,initial=0,controller=turboController(networkWindow()
  controller.measure(speed*8/1000000);graph.push(speed*8/1000000);if(graph.length>60)graph.shift();if(!closed)renderTelemetry({mode:dashboardMode,bytes:n,total,speed,average,eta,done,window:controller.limit,peak:controller.peak,retries:controller.retries,active:active.size,cap:controller.cap,performanceMode,partSize,cryptoMs:controller.cryptoMs,storageMs:controller.storageMs,requestMs:controller.requestMs,bottleneck:controller.bottleneck,graph,provider,elapsed:Math.floor((now-started)/1000)});
  node.textContent=size(n)+' / '+size(total)+' · '+(100*n/total).toFixed(1)+'% | '+(speed*8/1000000).toFixed(2)+' Mbps · '+size(speed)+'/s (5s avg) | Confirmed avg '+(average*8/1000000).toFixed(2)+' Mbps | ETA '+(eta===null?'—':eta+'s')+' · '+Math.floor((now-started)/1000)+'s elapsed';};
  node.hidden=false;draw();const timer=setInterval(draw,350);
- return {begin(i){active.add(i)},end(i){active.delete(i)},set(i,n,max){inflight.set(i,Math.min(max,Math.max(0,n)))},clear(i){inflight.delete(i)},ack(i,n){inflight.delete(i);done+=n;controller.ack(n)},close(){clearInterval(timer);draw();closed=true;node.hidden=true;const result=el('lasttransfer');result.textContent=dashboardMode+' attempt: '+size(done-initial)+' confirmed in '+((performance.now()-started)/1000).toFixed(2)+'s · '+((done-initial)*8/1000000/Math.max(.001,(performance.now()-started)/1000)).toFixed(2)+' Mbps confirmed avg · '+controller.peak.toFixed(2)+' Mbps peak · '+controller.retries+' retries (excluding setup)';finishTelemetry(dashboardMode)}};
+ return {large:total>150000000,begin(i){active.add(i)},end(i){active.delete(i)},set(i,n,max){inflight.set(i,Math.min(max,Math.max(0,n)))},clear(i){inflight.delete(i)},ack(i,n){inflight.delete(i);done+=n;controller.ack(n,Math.max(0,total-done))},close(){clearInterval(timer);draw();closed=true;node.hidden=true;const result=el('lasttransfer');result.textContent=dashboardMode+' attempt: '+size(done-initial)+' confirmed in '+((performance.now()-started)/1000).toFixed(2)+'s · '+((done-initial)*8/1000000/Math.max(.001,(performance.now()-started)/1000)).toFixed(2)+' Mbps confirmed avg · '+controller.peak.toFixed(2)+' Mbps peak · '+controller.retries+' retries (excluding setup)';finishTelemetry(dashboardMode)}};
 }
 let paused=false;
 const pauseButton=document.createElement('button');pauseButton.type='button';pauseButton.textContent='Pause transfer';pauseButton.hidden=true;el('progress').after(pauseButton);
@@ -89,7 +90,7 @@ const stopped=()=>cancelRequested;
 function assertRunning(stop=()=>false){if(stop())throw Error('Transfer interrupted')}
 async function wait(ms,stop){for(let n=0;n<ms;n+=250){assertRunning(stop);await delay(Math.min(250,ms-n))}}
 async function retryPart(work,i,canPause=false,stop=()=>false,retry409=false,controller=null){
- for(let attempt=0;;attempt++){assertRunning(stop);while(canPause&&paused)await wait(250,stop);try{const result=await work(i);return result}catch(e){if(attempt>=3||(e.status>=400&&e.status<500&&e.status!==429&&!(retry409&&e.status===409)))throw e;controller?.failure(e.status===429?Math.min(65,e.retryAfter+1)*1000:0);await wait(e.status===429?Math.min(65,e.retryAfter+1)*1000:e.status===409?2000:800*2**attempt,stop)}}
+ for(let attempt=0;;attempt++){assertRunning(stop);while(canPause&&paused)await wait(250,stop);try{const result=await work(i);return result}catch(e){if(attempt>=3||(e.status>=400&&e.status<500&&e.status!==429&&!(retry409&&e.status===409)))throw e;controller?.failure(e.status===429?Math.min(65,e.retryAfter+1)*1000:0);await wait(e.status===429?Math.min(65,e.retryAfter+1)*1000:e.status===409?1500+Math.random()*500:600*2**attempt+Math.random()*350,stop)}}
 }
 async function parallelParts(count,concurrency,work,progress,canPause=false,stop=()=>false,controller=null){
  let next=0,done=0,failure=null;const active=new Map();
@@ -164,7 +165,7 @@ async function sendJob(j){
   const missing=Array.from({length:j.init.parts},(_,i)=>i).filter(i=>!received.has(i));
   await parallelParts(missing.length,networkWindow(),async i=>send(missing[i],await getPart(j.db,j.id,missing[i])),(_,i)=>progress(Math.min(partSize,j.size-missing[i]*partSize)),true,stopped,controller);
  }else{
-  await uploadWindow({job:j,received,window:()=>controller.limit,readPart:i=>j.source.read(Math.min(partSize,j.size-i*partSize)),sendPart:(i,blob)=>retryPart(()=>send(i,blob),i,true,stopped,true,controller),onAck:i=>progress(Math.min(partSize,j.size-i*partSize)),beforeRead:async()=>{assertRunning(stopped);while(paused)await wait(250,stopped)}});
+  await uploadWindow({job:j,received,window:()=>controller.limit,lookahead:controller.cap>4?1:0,readPart:i=>j.source.read(Math.min(partSize,j.size-i*partSize)),sendPart:(i,blob)=>retryPart(()=>send(i,blob),i,true,stopped,true,controller),onAck:i=>progress(Math.min(partSize,j.size-i*partSize)),beforeRead:async()=>{assertRunning(stopped);while(paused)await wait(250,stopped)}});
  }
  assertRunning(stopped);return await retryPart(async()=> (await request({action:'finish',code:j.init.code,token:j.init.token})).json(),0,true,stopped,true);
  }finally{meter.close()}
