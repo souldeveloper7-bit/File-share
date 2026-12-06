@@ -39,7 +39,7 @@ el('performance-mode').onchange=()=>{try{localStorage.setItem('flashdrop.perform
 // XHR exposes actual in-flight byte progress, including before a chunk is acknowledged.
 async function transferXHR(path,body,headers,onProgress,upload=false,controller=null,meter=null,index=null){
  while(controller&&performance.now()<controller.waitUntil)await wait(Math.min(250,controller.waitUntil-performance.now()),upload?stopped:()=>false);
- await acquireChunk(upload?stopped:()=>false);if(upload)assertRunning(stopped);const started=performance.now();meter?.begin(index);
+ await acquireChunk(upload?stopped:()=>false);while(controller&&performance.now()<controller.waitUntil)await wait(Math.min(250,controller.waitUntil-performance.now()),upload?stopped:()=>false);if(upload)assertRunning(stopped);const started=performance.now();meter?.begin(index);
  return new Promise((resolve,reject)=>{
   const x=new XMLHttpRequest();x.open('POST',path);x.timeout=60000;x.responseType='arraybuffer';
   for(const [k,v] of Object.entries(headers))x.setRequestHeader(k,v);
@@ -79,7 +79,7 @@ function liveMeter(id,total,initial=0,controller=turboController(networkWindow()
  controller.measure(speed*8/1000000);graph.push(speed*8/1000000);if(graph.length>60)graph.shift();if(!closed)renderTelemetry({mode:dashboardMode,bytes:n,total,speed,average,eta,done,window:controller.limit,peak:controller.peak,retries:controller.retries,active:active.size,cap:controller.cap,performanceMode,partSize,cryptoMs:controller.cryptoMs,storageMs:controller.storageMs,requestMs:controller.requestMs,bottleneck:controller.bottleneck,graph,provider,elapsed:Math.floor((now-started)/1000)});
  node.textContent=size(n)+' / '+size(total)+' · '+(100*n/total).toFixed(1)+'% | '+(speed*8/1000000).toFixed(2)+' Mbps · '+size(speed)+'/s (5s avg) | Confirmed avg '+(average*8/1000000).toFixed(2)+' Mbps | ETA '+(eta===null?'—':eta+'s')+' · '+Math.floor((now-started)/1000)+'s elapsed';};
  node.hidden=false;draw();const timer=setInterval(draw,350);
- return {begin(i){active.add(i)},end(i){active.delete(i)},set(i,n,max){inflight.set(i,Math.min(max,Math.max(0,n)))},clear(i){inflight.delete(i)},ack(i,n){inflight.delete(i);done+=n;controller.ack(n)},close(){clearInterval(timer);draw();closed=true;node.hidden=true;finishTelemetry(dashboardMode)}};
+ return {begin(i){active.add(i)},end(i){active.delete(i)},set(i,n,max){inflight.set(i,Math.min(max,Math.max(0,n)))},clear(i){inflight.delete(i)},ack(i,n){inflight.delete(i);done+=n;controller.ack(n)},close(){clearInterval(timer);draw();closed=true;node.hidden=true;const result=el('lasttransfer');result.textContent=dashboardMode+' attempt: '+size(done-initial)+' confirmed in '+((performance.now()-started)/1000).toFixed(2)+'s · '+((done-initial)*8/1000000/Math.max(.001,(performance.now()-started)/1000)).toFixed(2)+' Mbps confirmed avg · '+controller.peak.toFixed(2)+' Mbps peak · '+controller.retries+' retries (excluding setup)';finishTelemetry(dashboardMode)}};
 }
 let paused=false;
 const pauseButton=document.createElement('button');pauseButton.type='button';pauseButton.textContent='Pause transfer';pauseButton.hidden=true;el('progress').after(pauseButton);
@@ -115,7 +115,7 @@ async function clearLocal(job){if(job?.db){try{await clearJob(job.db,job.id)}cat
 function showTransfer(j){current={code:j.code,expiresAt:j.expiresAt};el('outcode').textContent=j.code;el('expires').textContent=String(j.expiresAt).startsWith('9999-12-31')?'Never expires':'Expires '+new Date(j.expiresAt).toLocaleString();el('success').hidden=false;try{prepareQR()}catch{el('qrwrap').hidden=true;qrFile=null}status('result','Transfer created. Save your six-digit code or link; anyone with it can download.','success')}
 function storedJob(j,state){return {id:j.id,createdAt:j.createdAt,size:j.size,init:j.init,state}}
 async function createJob(file){
- const cryptoStats={count:0,sum:0};const source=await createEncryptedSource(file,{cryptoParallel:mobile?1:Math.min(4,Math.max(1,Math.floor((navigator.hardwareConcurrency||4)/2))),onCrypto:ms=>{cryptoStats.count++;cryptoStats.sum+=ms;cryptoStats.controller?.timing({cryptoMs:ms})}}),j={id:typeof crypto.randomUUID==='function'?crypto.randomUUID():token(),createdAt:Date.now(),source,size:source.size,secret:source.secret,token:token(),days:neverExpiry&&adminMode?'never':Number(el('days').value),stageIndex:0,next:0,staged:false,db:null,cryptoStats};
+ const cryptoStats={count:0,sum:0};const source=await createEncryptedSource(file,{cryptoParallel:mobile?(navigator.deviceMemory>=4&&navigator.hardwareConcurrency>=4?2:1):Math.min(4,Math.max(1,Math.floor((navigator.hardwareConcurrency||4)/2))),onCrypto:ms=>{cryptoStats.count++;cryptoStats.sum+=ms;cryptoStats.controller?.timing({cryptoMs:ms})}}),j={id:typeof crypto.randomUUID==='function'?crypto.randomUUID():token(),createdAt:Date.now(),source,size:source.size,secret:source.secret,token:token(),days:neverExpiry&&adminMode?'never':Number(el('days').value),stageIndex:0,next:0,staged:false,db:null,cryptoStats};
  if(!el('directmode').checked&&await enoughDeviceSpace(j.size)){try{j.db=await openPendingStore()}catch{}}
  return j;
 }
@@ -151,10 +151,10 @@ async function sendJob(j){
  const received=new Set(info.received),partSize=j.init.partSize;
  let sent=[...received].reduce((n,i)=>n+Math.min(partSize,j.size-i*partSize),0),startSent=sent;const started=performance.now();
  const progress=n=>{sent+=n;const speed=(sent-startSent)/Math.max(.1,(performance.now()-started)/1000);el('progress').value=Math.round((j.staged?20:0)+(j.staged?80:100)*sent/j.size);status('result',size(sent)+' / '+size(j.size)+' · '+size(speed)+'/s · ~'+Math.ceil((j.size-sent)/Math.max(1,speed))+' s left')};
- const controller=turboController(networkWindow(),{mode:selectedMode()});if(j.cryptoStats){if(j.cryptoStats.count)controller.timing({cryptoMs:j.cryptoStats.sum/j.cryptoStats.count});j.cryptoStats.controller=controller}const meter=liveMeter('uplive',j.size,sent,controller,j.init.provider||'unknown',partSize);let useBinary=binaryParts;
+ const controller=turboController(networkWindow(),{mode:selectedMode()});if(j.cryptoStats){if(j.cryptoStats.count)controller.timing({cryptoMs:j.cryptoStats.sum/j.cryptoStats.count});j.cryptoStats.controller=controller}const meter=liveMeter('uplive',j.size,sent,controller,j.init.provider||'unknown',partSize);let useBinary=binaryParts;const binaryFailures=new Map();
  const send=async(index,blob)=>{if(!blob)throw Error('Temporary encrypted part missing; cancel and restart');try{
  let uploaded=false;
- if(useBinary){try{await transferXHR('/api/v3',blob,{'Content-Type':'application/octet-stream','X-FD-Code':j.init.code,'X-FD-Token':j.init.token,'X-FD-Index':String(index)},n=>meter.set(index,n,blob.size),true,controller,meter,index);uploaded=true}catch(e){if(![400,413,415].includes(e.status))throw e;useBinary=false;controller.failure();meter.clear(index);}}
+ if(useBinary&&(binaryFailures.get(index)||0)<2){try{await transferXHR('/api/v3',blob,{'Content-Type':'application/octet-stream','X-FD-Code':j.init.code,'X-FD-Token':j.init.token,'X-FD-Index':String(index)},n=>meter.set(index,n,blob.size),true,controller,meter,index);uploaded=true}catch(e){if(![400,413,415].includes(e.status)){if(!e.status||[500,502,503,504].includes(e.status))binaryFailures.set(index,(binaryFailures.get(index)||0)+1);throw e}useBinary=false;controller.failure();meter.clear(index);}}
  if(!uploaded){const encoded=await encode(blob),body=JSON.stringify({action:'part',code:j.init.code,token:j.init.token,index,data:encoded});await transferXHR('/api/v3',body,{'Content-Type':'application/json'},n=>meter.set(index,n*blob.size/body.length,blob.size),true,controller,meter,index)}
  }catch(e){meter.clear(index);throw e}
  meter.ack(index,blob.size);
