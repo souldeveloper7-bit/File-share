@@ -68,6 +68,11 @@ if(action==='health'){
  const enabled=configured(process.env,await d.collection('settings').findOne({_id:'global'})),checks=await Promise.all(ACTIVE_POOLS.map(async p=>({id:p,configured:enabled[p],healthy:enabled[p]?await storage.checkProvider(p,{force:true}):null})));
  return res.json({checks,checkedAt:new Date()});
 }
+if(action==='analytics'){
+ const now=new Date(),week=new Date(now-7*86400000),month=new Date(now-30*86400000);
+ const [row]=await c.aggregate([{$group:{_id:null,pending:{$sum:{$cond:[{$and:[{$eq:['$ready',false]},{$gt:['$expiresAt',now]}]},1,0]}},cleanup:{$sum:{$cond:[{$eq:['$deletePending',true]},1,0]}},created7:{$sum:{$cond:[{$gte:['$createdAt',week]},1,0]}},created30:{$sum:{$cond:[{$gte:['$createdAt',month]},1,0]}},bytes7:{$sum:{$cond:[{$gte:['$createdAt',week]},{$ifNull:['$size',0]},0]}},bytes30:{$sum:{$cond:[{$gte:['$createdAt',month]},{$ifNull:['$size',0]},0]}}}}]).toArray();
+ return res.json({metrics:row||{pending:0,cleanup:0,created7:0,created30:0,bytes7:0,bytes30:0},asOf:now,scope:'retained records; not lifetime bandwidth'});
+}
 if(action==='list'){
 const now=new Date(),page=Number.isInteger(b.page)?Math.min(Math.max(0,b.page),10000):0,match={};
 if(b.provider==='drive')match.version=4;
