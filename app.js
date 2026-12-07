@@ -30,12 +30,12 @@ try{const incoming=linkCode(location.href);if(incoming){el('code').value=incomin
 async function request(body,path='/api/v3'){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(60000)});if(!r.ok){let m;try{m=(await r.json()).error}catch{}const e=Error(m||'Request failed ('+r.status+')');e.status=r.status;e.retryAfter=Number(r.headers.get('Retry-After'))||60;throw e}return r}
 const networkWindow=()=>transferWindow({saveData:navigator.connection?.saveData,effectiveType:navigator.connection?.effectiveType,deviceMemory:navigator.deviceMemory,hardwareConcurrency:navigator.hardwareConcurrency});
 // XHR exposes actual in-flight byte progress, including before a chunk is acknowledged.
-function transferXHR(path,body,headers,onProgress,upload=false,onTiming=()=>{}){
+function transferXHR(path,body,headers,onProgress,upload=false){
  return new Promise((resolve,reject)=>{
-  const started=performance.now();const x=new XMLHttpRequest();x.open('POST',path);x.timeout=60000;x.responseType='arraybuffer';
+  const x=new XMLHttpRequest();x.open('POST',path);x.timeout=60000;x.responseType='arraybuffer';
   for(const [k,v] of Object.entries(headers))x.setRequestHeader(k,v);
   (upload?x.upload:x).onprogress=e=>onProgress(e.loaded);
-  x.onload=()=>{if(x.status>=200&&x.status<300){const timings={request:performance.now()-started};for(const match of (x.getResponseHeader('Server-Timing')||'').matchAll(/(lease|storage|commit);dur=([\d.]+)/g)){const n=Number(match[2]);if(Number.isFinite(n)&&n>=0)timings[match[1]]=n}onTiming(timings);return resolve(x.response)}let msg;try{msg=JSON.parse(new TextDecoder().decode(x.response)).error}catch{}const e=Error(msg||'Request failed ('+x.status+')');e.status=x.status;e.retryAfter=Number(x.getResponseHeader('Retry-After'))||60;reject(e)};
+  x.onload=()=>{if(x.status>=200&&x.status<300)return resolve(x.response);let msg;try{msg=JSON.parse(new TextDecoder().decode(x.response)).error}catch{}const e=Error(msg||'Request failed ('+x.status+')');e.status=x.status;e.retryAfter=Number(x.getResponseHeader('Retry-After'))||60;reject(e)};
   x.onerror=()=>reject(Error('Network interrupted'));x.ontimeout=()=>reject(Error('Transfer timed out'));x.onabort=()=>reject(Error('Transfer interrupted'));x.send(body);
  });
 }
@@ -52,7 +52,7 @@ function renderTelemetry(state){
  el('gaugethroughput').textContent=(t.speed/1000000).toFixed(2)+' MB/s';el('gaugeconnections').textContent=t.window;
  el('gaugeeta').textContent=t.eta===null?'—':t.eta+'s';el('gaugeconfirmed').textContent=(t.average*8/1000000).toFixed(2)+' Mbps';
  el('gaugebytes').textContent=size(t.bytes)+' / '+size(t.total);el('gaugepercent').textContent=pct.toFixed(1)+'%';el('gaugeprogress').value=pct;
- el('gaugepeak').textContent=t.peak.toFixed(2)+' Mbps';el('gaugeretries').textContent=t.retries;el('gaugeactive').textContent=t.active;el('gaugeprovider').textContent=t.provider;el('gaugeelapsed').textContent=t.elapsed+'s';el('gaugestatus').textContent='5-second rolling speed · '+size(t.done)+' confirmed'+(t.timing?' · '+t.timing:'')+(t.bytes>=t.total&&t.done<t.total?' · Awaiting storage confirmation':'');
+ el('gaugepeak').textContent=t.peak.toFixed(2)+' Mbps';el('gaugeretries').textContent=t.retries;el('gaugeactive').textContent=t.active;el('gaugeprovider').textContent=t.provider;el('gaugeelapsed').textContent=t.elapsed+'s';el('gaugestatus').textContent='5-second rolling speed · '+size(t.done)+' confirmed'+(t.bytes>=t.total&&t.done<t.total?' · Awaiting storage confirmation':'');
 }
 function finishTelemetry(mode){
  gaugeState.delete(mode);if(gaugeState.size){renderTelemetry([...gaugeState.values()].at(-1));return}
@@ -62,15 +62,15 @@ function finishTelemetry(mode){
 }
 document.querySelectorAll('[data-deck-mode]').forEach(a=>a.addEventListener('click',()=>{const mode=a.dataset.deckMode;el(mode==='receive'?'receivetab':'sendtab').click();if(mode==='text')el('quickshare').open=true;}));
 function liveMeter(id,total,initial=0,controller=adaptiveWindow(networkWindow()),provider='unknown'){
- const node=el(id),inflight=new Map(),timing={request:{sum:0,count:0},storage:{sum:0,count:0},lease:{sum:0,count:0},commit:{sum:0,count:0}};const timingText=()=>Object.entries(timing).filter(([,v])=>v.count).map(([k,v])=>k+' '+Math.round(v.sum/v.count)+' ms').join(' · ');const dashboardMode=id==='uplive'?'UPLOAD':'DOWNLOAD';let closed=false;let done=initial;const started=performance.now(),samples=[{at:started,bytes:initial}];
+ const node=el(id),inflight=new Map();const dashboardMode=id==='uplive'?'UPLOAD':'DOWNLOAD';let closed=false;let done=initial;const started=performance.now(),samples=[{at:started,bytes:initial}];
  const draw=()=>{const now=performance.now(),n=Math.min(total,done+[...inflight.values()].reduce((a,b)=>a+b,0));
  if(now-samples.at(-1).at>=250){samples.push({at:now,bytes:n});while(samples.length>2&&samples[1].at<=now-5000)samples.shift()}
  const base=samples[0],speed=Math.max(0,(n-base.bytes)/Math.max(.25,(now-base.at)/1000)),average=Math.max(0,(done-initial)/Math.max(.25,(now-started)/1000));
  const eta=speed>1?Math.ceil((total-n)/speed):null;
- controller.measure(speed*8/1000000);if(!closed)renderTelemetry({mode:dashboardMode,bytes:n,total,speed,average,eta,done,window:controller.limit,peak:controller.peak,retries:controller.retries,active:inflight.size,provider,timing:timingText(),elapsed:Math.floor((now-started)/1000)});
+ controller.measure(speed*8/1000000);if(!closed)renderTelemetry({mode:dashboardMode,bytes:n,total,speed,average,eta,done,window:controller.limit,peak:controller.peak,retries:controller.retries,active:inflight.size,provider,elapsed:Math.floor((now-started)/1000)});
  node.textContent=size(n)+' / '+size(total)+' · '+(100*n/total).toFixed(1)+'% | '+(speed*8/1000000).toFixed(2)+' Mbps · '+size(speed)+'/s (5s avg) | Confirmed avg '+(average*8/1000000).toFixed(2)+' Mbps | ETA '+(eta===null?'—':eta+'s')+' · '+Math.floor((now-started)/1000)+'s elapsed';};
  node.hidden=false;draw();const timer=setInterval(draw,350);
- return {set(i,n,max){inflight.set(i,Math.min(max,Math.max(0,n)))},timing(values){for(const [k,v] of Object.entries(values))if(timing[k]&&Number.isFinite(v)&&v>=0){timing[k].sum+=v;timing[k].count++}},clear(i){inflight.delete(i)},ack(i,n){inflight.delete(i);done+=n;draw()},close(){clearInterval(timer);draw();closed=true;node.hidden=true;finishTelemetry(dashboardMode)}};
+ return {set(i,n,max){inflight.set(i,Math.min(max,Math.max(0,n)));draw()},clear(i){inflight.delete(i)},ack(i,n){inflight.delete(i);done+=n;draw()},close(){clearInterval(timer);draw();closed=true;node.hidden=true;finishTelemetry(dashboardMode)}};
 }
 let paused=false;
 const pauseButton=document.createElement('button');pauseButton.type='button';pauseButton.textContent='Pause transfer';pauseButton.hidden=true;el('progress').after(pauseButton);
@@ -80,7 +80,7 @@ const stopped=()=>cancelRequested;
 function assertRunning(stop=()=>false){if(stop())throw Error('Transfer interrupted')}
 async function wait(ms,stop){for(let n=0;n<ms;n+=250){assertRunning(stop);await delay(Math.min(250,ms-n))}}
 async function retryPart(work,i,canPause=false,stop=()=>false,retry409=false,controller=null){
- for(let attempt=0;;attempt++){assertRunning(stop);while(canPause&&paused)await wait(250,stop);try{const result=await work(i);controller?.ack();return result}catch(e){if(attempt>=3||(e.status>=400&&e.status<500&&e.status!==429&&!(retry409&&e.status===409)))throw e;controller?.failure();await wait(e.status===429?Math.min(65,e.retryAfter+1)*1000:e.status===409?1500+Math.random()*500:800*2**attempt+Math.random()*250,stop)}}
+ for(let attempt=0;;attempt++){assertRunning(stop);while(canPause&&paused)await wait(250,stop);try{const result=await work(i);controller?.ack();return result}catch(e){if(attempt>=3||(e.status>=400&&e.status<500&&e.status!==429&&!(retry409&&e.status===409)))throw e;controller?.failure();await wait(e.status===429?Math.min(65,e.retryAfter+1)*1000:e.status===409?2000:800*2**attempt,stop)}}
 }
 async function parallelParts(count,concurrency,work,progress,canPause=false,stop=()=>false,controller=null){
  let next=0,done=0,failure=null;const active=new Map();
@@ -142,11 +142,11 @@ async function sendJob(j){
  const received=new Set(info.received),partSize=j.init.partSize;
  let sent=[...received].reduce((n,i)=>n+Math.min(partSize,j.size-i*partSize),0),startSent=sent;const started=performance.now();
  const progress=n=>{sent+=n;const speed=(sent-startSent)/Math.max(.1,(performance.now()-started)/1000);el('progress').value=Math.round((j.staged?20:0)+(j.staged?80:100)*sent/j.size);status('result',size(sent)+' / '+size(j.size)+' · '+size(speed)+'/s · ~'+Math.ceil((j.size-sent)/Math.max(1,speed))+' s left')};
- const controller=adaptiveWindow(networkWindow());const meter=liveMeter('uplive',j.size,sent,controller,j.init.provider||'unknown');let useBinary=binaryParts;const binaryFailures=new Map();
+ const controller=adaptiveWindow(networkWindow());const meter=liveMeter('uplive',j.size,sent,controller,j.init.provider||'unknown');let useBinary=binaryParts;
  const send=async(index,blob)=>{if(!blob)throw Error('Temporary encrypted part missing; cancel and restart');try{
  let uploaded=false;
- if(useBinary&&(binaryFailures.get(index)||0)<2){try{await transferXHR('/api/v3',blob,{'Content-Type':'application/octet-stream','X-FD-Code':j.init.code,'X-FD-Token':j.init.token,'X-FD-Index':String(index)},n=>meter.set(index,n,blob.size),true,meter.timing);uploaded=true}catch(e){if([400,413,415].includes(e.status)){useBinary=false;meter.clear(index)}else{if(!e.status||[500,502,503,504].includes(e.status))binaryFailures.set(index,(binaryFailures.get(index)||0)+1);throw e}}}
- if(!uploaded){const encoded=await encode(blob),body=JSON.stringify({action:'part',code:j.init.code,token:j.init.token,index,data:encoded});await transferXHR('/api/v3',body,{'Content-Type':'application/json'},n=>meter.set(index,n*blob.size/body.length,blob.size),true,meter.timing)}
+ if(useBinary){try{await transferXHR('/api/v3',blob,{'Content-Type':'application/octet-stream','X-FD-Code':j.init.code,'X-FD-Token':j.init.token,'X-FD-Index':String(index)},n=>meter.set(index,n,blob.size),true);uploaded=true}catch(e){if(![400,413,415,500,502,503,504].includes(e.status)&&e.status)throw e;useBinary=false;meter.clear(index);}}
+ if(!uploaded){const encoded=await encode(blob),body=JSON.stringify({action:'part',code:j.init.code,token:j.init.token,index,data:encoded});await transferXHR('/api/v3',body,{'Content-Type':'application/json'},n=>meter.set(index,n*blob.size/body.length,blob.size),true)}
  }catch(e){meter.clear(index);throw e}
  meter.ack(index,blob.size);
  };
@@ -214,7 +214,7 @@ el('receive').onsubmit=async e=>{
    const route=info.provider==='drive'?'/api/v4':'/api/v3',partSize=info.provider==='drive'?3*1024*1024:2500000;
    let total=0;const started=performance.now();
    const controller=adaptiveWindow(networkWindow());const meter=liveMeter('downlive',info.size,0,controller,info.provider||'unknown');
-   const fetchPart=async i=>{let data;try{data=await transferXHR(route,JSON.stringify({action:'chunk',code,password,grant,index:i}),{'Content-Type':'application/json'},n=>meter.set(i,n,Math.min(partSize,info.size-i*partSize)),false,meter.timing)}catch(e){meter.clear(i);throw e}meter.ack(i,data.byteLength);total+=data.byteLength;el('downprogress').value=Math.round(total/info.size*100);status('status',size(total)+' / '+size(info.size)+' · '+size(total/Math.max(.1,(performance.now()-started)/1000))+'/s');return data};
+   const fetchPart=async i=>{let data;try{data=await transferXHR(route,JSON.stringify({action:'chunk',code,password,grant,index:i}),{'Content-Type':'application/json'},n=>meter.set(i,n,Math.min(partSize,info.size-i*partSize)))}catch(e){meter.clear(i);throw e}meter.ack(i,data.byteLength);total+=data.byteLength;el('downprogress').value=Math.round(total/info.size*100);status('status',size(total)+' / '+size(info.size)+' · '+size(total/Math.max(.1,(performance.now()-started)/1000))+'/s');return data};
    try{
    if(info.encrypted){const reader=prefetchParts(info.parts,()=>controller.limit,i=>retryPart(fetchPart,i,false,()=>false,false,controller));try{const opened=await decryptTransport({size:info.size,parts:info.parts,partSize,secret,sink,getPart:i=>reader.read(i)});file=opened.file;name=opened.name}finally{await reader.close()}}
    else{const parts=[];await parallelParts(info.parts,networkWindow(),async i=>{parts[i]=await fetchPart(i)},()=>{},false,()=>false,controller);if(total!==info.size)throw Error('File incomplete. Try again.');file=new Blob(parts,{type:'application/octet-stream'})}
