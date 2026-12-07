@@ -1,3 +1,4 @@
+import {confirmStoredPart} from '../lib/confirm-part.js';
 import {purgeTransfer} from '../lib/purge-transfer.js';
 import {readFactor,factorVersion} from '../lib/admin-totp.js';
 import {keyConfigured,validFileKey,wrapFileKey,unwrapFileKey,accessGrant,validGrant} from '../lib/key-vault.js';
@@ -120,8 +121,8 @@ try{
  const storageMs=performance.now()-storageStart,commitStart=performance.now();
  // Acknowledgement and release are a single atomic mutation. Never acknowledge
  // a cancelled transfer or a writer whose lease has expired.
- const saved=await c.updateOne({...activeUpload(b.code,b.token),prefix:t.prefix,writers:{$elemMatch:{id:writer,index:b.index,until:{$gt:new Date()}}}},{$addToSet:{received:b.index},$set:{uploadExpiresAt:uploadExpiry()},$pull:{writers:{id:writer}}});
- if(!saved.matchedCount)return res.status(410).json({error:'Upload cancelled or expired'});
+ const saved=await confirmStoredPart(c,{active:activeUpload(b.code,b.token),prefix:t.prefix,index:b.index,writer,uploadExpiresAt:uploadExpiry()});
+ if(!saved)return res.status(410).json({error:'Upload cancelled or expired'});
  released=true;
  res.setHeader('Server-Timing','lease;dur='+leaseMs.toFixed(2)+', storage;dur='+storageMs.toFixed(2)+', commit;dur='+(performance.now()-commitStart).toFixed(2));
  return res.json({received:b.index});
