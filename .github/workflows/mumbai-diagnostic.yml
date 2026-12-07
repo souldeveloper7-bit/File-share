@@ -1,4 +1,4 @@
-name: Mumbai live upload diagnostic
+name: Mumbai V9.1 live performance diagnostic
 on:
   push:
     branches: [flashdrop-mumbai-latency]
@@ -22,14 +22,14 @@ jobs:
           import {createEncryptedSource,uploadWindow} from './lib/stream-transfer.js';
           import {performance} from 'node:perf_hooks';
           const endpoint='https://flashdrop-pro.vercel.app/api/v3', elapsed=t=>Math.round(performance.now()-t);
-          const request=async (body,headers)=>{const r=await fetch(endpoint,{method:'POST',headers:headers||{'Content-Type':'application/json'},body:headers?body:JSON.stringify(body),signal:AbortSignal.timeout(45000)});if(!r.ok){const e=Error('HTTP '+r.status);e.status=r.status;throw e}return r.json()};
+          const request=async (body,headers)=>{const r=await fetch(endpoint,{method:'POST',headers:headers||{'Content-Type':'application/json'},body:headers?body:JSON.stringify(body),signal:AbortSignal.timeout(45000)});if(!r.ok){const e=Error('HTTP '+r.status);e.status=r.status;throw e}const bodyOut=await r.json();return {...bodyOut,serverTiming:r.headers.get('server-timing')||''}};
           const size=30000000,source=await createEncryptedSource(new File([randomBytes(size)],'synthetic-diagnostic.bin')),token=randomBytes(32).toString('hex');
           let init,clean=false,failures=0,ack=0;const samples=[];
           try{
             const start=performance.now();init=await request({action:'init',encrypted:true,size:source.size,days:1,keyMode:'short',fileKey:source.secret,uploadToken:token});
             console.log('ALLOCATED',JSON.stringify({provider:init.provider,parts:init.parts,ms:elapsed(start)}));
             const t=performance.now();
-            await uploadWindow({job:{next:0,init},received:new Set(),window:8,readPart:i=>source.read(Math.min(init.partSize,source.size-i*init.partSize)),sendPart:async(i,b)=>{const x=performance.now();try{await request(b,{'Content-Type':'application/octet-stream','X-FD-Code':init.code,'X-FD-Token':init.token,'X-FD-Index':String(i)})}catch(e){failures++;if(![400,413,415,500,502,503,504].includes(e.status)&&e.status)throw e;await request({action:'part',code:init.code,token:init.token,index:i,data:Buffer.from(await b.arrayBuffer()).toString('base64')})}ack+=b.size;samples.push({index:i,ms:elapsed(x),ackMs:elapsed(t),bytes:ack})}});
+            await uploadWindow({job:{next:0,init},received:new Set(),window:8,readPart:i=>source.read(Math.min(init.partSize,source.size-i*init.partSize)),sendPart:async(i,b)=>{const x=performance.now();let response;try{response=await request(b,{'Content-Type':'application/octet-stream','X-FD-Code':init.code,'X-FD-Token':init.token,'X-FD-Index':String(i)})}catch(e){failures++;if(![400,413,415,500,502,503,504].includes(e.status)&&e.status)throw e;response=await request({action:'part',code:init.code,token:init.token,index:i,data:Buffer.from(await b.arrayBuffer()).toString('base64')})}ack+=b.size;samples.push({index:i,ms:elapsed(x),ackMs:elapsed(t),bytes:ack,timing:response?.serverTiming||''})}});
             const duration=elapsed(t),lat=samples.filter(s=>s.index<init.parts-1).map(s=>s.ms).sort((a,b)=>a-b);console.log('LIVE_UPLOAD',JSON.stringify({provider:init.provider,bytes:size,seconds:duration/1000,mbps:+(size*8/duration/1000).toFixed(2),failures,medianMs:lat[Math.floor(lat.length/2)],maxMs:lat.at(-1),samples}));
           }finally{
             if(init){try{const c=await request({action:'cancel',code:init.code,token:init.token});clean=c.ok===true&&!c.cleanupPending;console.log('CLEANUP',clean?'CONFIRMED':'PENDING')}catch{console.log('CLEANUP','PENDING')}}
