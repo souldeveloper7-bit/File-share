@@ -77,7 +77,7 @@ if(action==='list'){
 const now=new Date(),page=Number.isInteger(b.page)?Math.min(Math.max(0,b.page),10000):0,match={};
 if(b.provider==='drive')match.version=4;
 if(b.provider==='blob'){match.version={$ne:4};match.provider={$in:[null,'blob']};}
-if(['r2','supabase','b2','box'].includes(b.provider))match.provider=b.provider;
+if(['r2','supabase','b2','box','neon1','neon2'].includes(b.provider))match.provider=b.provider;
 if(typeof b.search==='string'&&b.search.trim()){
  const term=b.search.trim().slice(0,100);
  match.$or=[{_id:term},{$expr:{$gte:[{$indexOfCP:[{$toLower:{$ifNull:['$name','']}},{$literal:term.toLowerCase()}]},0]}}];

@@ -8,7 +8,7 @@ import {encryptFile,decryptFile} from '../lib/encrypted-file.js';
 import {makeCode,parseCode} from '../lib/share-code.js';
 test('Blob capacity increased conservatively; disconnected providers not selected',()=>{
  const enabled=configured({BLOB_READ_WRITE_TOKEN:'mock'});
- assert.deepEqual(enabled,{blob:true,supabase:false,r2:false,b2:false,box:false});
+ assert.deepEqual(enabled,{blob:true,supabase:false,r2:false,b2:false,box:false,neon1:false,neon2:false});
  assert.equal(CAPS.blob,1000000000);
  assert.equal(selectProvider(100000000,{blob:900000000},enabled),'blob');
  assert.equal(selectProvider(100000001,{blob:900000000},enabled),null);
@@ -63,7 +63,7 @@ test('Single-code authenticated encryption round trip and incorrect key rejectio
 
 test('Retired B2 and R2 cannot receive new uploads, legacy identity retained',()=>{
  const env={FLASHDROP_B2_ENABLED:'true',B2_KEY_ID:'mock',B2_APPLICATION_KEY:'mock',B2_BUCKET:'private',B2_REGION:'us-east-005',B2_ENDPOINT:'https://s3.us-east-005.backblazeb2.com',FLASHDROP_R2_ENABLED:'true',R2_ACCOUNT_ID:'mock',R2_ACCESS_KEY_ID:'mock',R2_SECRET_ACCESS_KEY:'mock',R2_BUCKET:'mock'};
- assert.equal(configured(env).b2,false);assert.equal(configured(env).r2,false);assert.deepEqual(ACTIVE_POOLS,['supabase','blob','box']);assert.equal(selectProvider(100,{},{b2:true,r2:true}),null);assert.equal(providerOf({version:3,provider:'b2'}),'b2');
+ assert.equal(configured(env).b2,false);assert.equal(configured(env).r2,false);assert.deepEqual(ACTIVE_POOLS,['supabase','blob','box','neon1','neon2']);assert.equal(selectProvider(100,{},{b2:true,r2:true}),null);assert.equal(providerOf({version:3,provider:'b2'}),'b2');
 });
 
 test('Box is opt-in and preserves existing provider ordering',()=>{const env={BOX_CLIENT_ID:'mock',BOX_CLIENT_SECRET:'mock',BOX_FOLDER_ID:'123',BOX_USER_ID:'456',FLASHDROP_KEY_WRAP_V1:'a'.repeat(64)};assert.equal(configured(env).box,false);assert.equal(configured({...env,FLASHDROP_BOX_ENABLED:'true'}).box,true);assert.equal(selectProvider(100,{},{blob:true,box:true}),'blob');assert.equal(selectProvider(100,{blob:CAPS.blob},{blob:true,box:true}),'box');assert.equal(selectProvider(101,{box:CAPS.box-100},{box:true}),null)});
