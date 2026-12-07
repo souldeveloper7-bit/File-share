@@ -1,4 +1,3 @@
-import {confirmStoredPart} from '../lib/confirm-part.js';
 import {purgeTransfer} from '../lib/purge-transfer.js';
 import {readFactor,factorVersion} from '../lib/admin-totp.js';
 import {keyConfigured,validFileKey,wrapFileKey,unwrapFileKey,accessGrant,validGrant} from '../lib/key-vault.js';
@@ -108,25 +107,18 @@ const data=binary?req.body:Buffer.from(b.data,'base64'),expected=Math.min(PART,t
 if(data.length!==expected)return res.status(400).json({error:'Invalid part size'});
 if(t.received.includes(b.index))return res.json({received:b.index});
 const writer=randomUUID(),filter={...activeUpload(b.code,b.token),prefix:t.prefix,received:{$ne:b.index},writers:{$not:{$elemMatch:{index:b.index,until:{$gt:now}}}}};
-const leaseStart=performance.now();const locked=await c.updateOne(filter,{$push:{writers:{id:writer,index:b.index,until:new Date(Date.now()+WRITE_LEASE_MS)}},$set:{uploadExpiresAt:uploadExpiry()}});
+const locked=await c.updateOne(filter,{$push:{writers:{id:writer,index:b.index,until:new Date(Date.now()+WRITE_LEASE_MS)}},$set:{uploadExpiresAt:uploadExpiry()}});
 if(!locked.modifiedCount){
  const latest=await c.findOne({...base,prefix:t.prefix});
  if(latest?.received?.includes(b.index)&&!latest.deletePending)return res.json({received:b.index});
  res.setHeader('Retry-After','2');return res.status(409).json({error:'Chunk busy or upload cancelled'});
 }
-let released=false;
 try{
- const storageStart=performance.now(),leaseMs=storageStart-leaseStart;
  await storage.write(providerOf(t),t.prefix+'/'+b.index,data);
- const storageMs=performance.now()-storageStart,commitStart=performance.now();
- // Acknowledgement and release are a single atomic mutation. Never acknowledge
- // a cancelled transfer or a writer whose lease has expired.
- const saved=await confirmStoredPart(c,{active:activeUpload(b.code,b.token),prefix:t.prefix,index:b.index,writer,uploadExpiresAt:uploadExpiry()});
- if(!saved)return res.status(410).json({error:'Upload cancelled or expired'});
- released=true;
- res.setHeader('Server-Timing','lease;dur='+leaseMs.toFixed(2)+', storage;dur='+storageMs.toFixed(2)+', commit;dur='+(performance.now()-commitStart).toFixed(2));
+ const saved=await c.updateOne({...activeUpload(b.code,b.token),prefix:t.prefix},{$addToSet:{received:b.index},$set:{uploadExpiresAt:uploadExpiry()}});
+ if(!saved.matchedCount)return res.status(410).json({error:'Upload cancelled or expired'});
  return res.json({received:b.index});
-}finally{if(!released)await c.updateOne({...base,prefix:t.prefix},{$pull:{writers:{id:writer}}})}
+}finally{await c.updateOne({...base,prefix:t.prefix},{$pull:{writers:{id:writer}}})}
 }
 // Limit code redemption across IPs as well as per IP; no key is returned for pending or expired files.
 if(action==='info'){
@@ -142,7 +134,7 @@ return res.json({name:t.name,size:t.size??null,parts:t.parts??1,legacy:!([3,4].i
 if(t.keyMode==='short'&&!validGrant(b.grant,t._id,t.prefix))return res.status(403).json({error:'Retrieve the transfer using its code first'});
 if(action==='chunk'){
 if(t.version!==3||!Number.isInteger(b.index)||b.index<0||b.index>=t.parts)return res.status(400).json({error:'Invalid part'});
-const storageStart=performance.now();const blob=await storage.read(providerOf(t),t.prefix+'/'+b.index);res.setHeader('Server-Timing','storage;dur='+(performance.now()-storageStart).toFixed(2));if(!blob)return res.status(404).json({error:'File unavailable'});
+const blob=await storage.read(providerOf(t),t.prefix+'/'+b.index);if(!blob)return res.status(404).json({error:'File unavailable'});
 res.setHeader('Content-Type','application/octet-stream');res.setHeader('X-Content-Type-Options','nosniff');return res.status(200).send(blob);
 }
 if(action==='complete'){await c.updateOne({_id:t._id},{$inc:{downloads:1}});return res.json({ok:true})}
