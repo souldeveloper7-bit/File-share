@@ -24,7 +24,7 @@ async function hmac(env){return crypto.subtle.importKey('raw',un64(env.MASTER_KE
 async function grant(env,t){const stamp=Math.min(t.expires,Date.now()+3600000),msg=t.prefix+':'+stamp;return stamp+'.'+b64(new Uint8Array(await crypto.subtle.sign('HMAC',await hmac(env),enc.encode(msg))))}
 async function verify(env,t,g){if(typeof g!=='string'||!/^\d{13}\.[\w-]{43}$/.test(g))return false;const [stamp,sig]=g.split('.');return Number(stamp)>Date.now()&&crypto.subtle.verify('HMAC',await hmac(env),un64(sig),enc.encode(t.prefix+':'+stamp))}
 function reply(t,token){return {code:t.code,token,parts:t.parts,partSize:PART,provider:'cloudflare-kv',shortCode:true,expiresAt:iso(t.expires),ready:t.state==='ready'}}
-async function clean(db,now){await db.batch([query(db,'DELETE FROM parts WHERE prefix IN (SELECT prefix FROM transfers WHERE expires<=? LIMIT 100)',now),query(db,'DELETE FROM transfers WHERE expires<=? AND prefix NOT IN (SELECT prefix FROM parts) LIMIT 100',now),query(db,'DELETE FROM rate WHERE expires<=? LIMIT 500',now)])}
+async function clean(db,now){await db.batch([query(db,'DELETE FROM parts WHERE prefix IN (SELECT prefix FROM transfers WHERE expires<=? LIMIT 100)',now),query(db,'DELETE FROM transfers WHERE code IN (SELECT code FROM transfers WHERE expires<=? AND prefix NOT IN (SELECT prefix FROM parts) LIMIT 100)',now),query(db,'DELETE FROM rate WHERE k IN (SELECT k FROM rate WHERE expires<=? LIMIT 500)',now)])}
 async function api(req,env){
  const db=env.DB,now=Date.now();
  if(req.method==='GET')return json({admin:false,maxBytes:MAX,shortCodeEnabled:true,binaryParts:true});
@@ -58,7 +58,7 @@ async function api(req,env){
   const t=await query(db,'SELECT * FROM transfers WHERE code=? AND token_hash=?',b.code,await digest(b.token)).first();
   if(!t||t.expires<=now||t.state==='cancelled')return err('Upload unavailable',404);
   if(action==='uploadStatus'){const rows=await query(db,"SELECT idx FROM parts WHERE prefix=? AND state='ready' ORDER BY idx",t.prefix).all();return json({ready:t.state==='ready',received:rows.results.map(x=>x.idx),parts:t.parts,expiresAt:iso(t.expires),provider:'cloudflare-kv'})}
-  if(action==='cancel'){if(t.state==='ready')return json({ok:false,ready:true,code:t.code,expiresAt:iso(t.expires)});await query(db,"UPDATE transfers SET state='cancelled',wrapped='' WHERE prefix=? AND state='pending'",t.prefix).run();return json({ok:true,cleanupPending:true,message:'Cancelled; encrypted objects expire automatically.'})}
+  if(action==='cancel'){if(t.state==='ready')return json({ok:false,ready:true,code:t.code,expiresAt:iso(t.expires)});const r=await query(db,"UPDATE transfers SET state='cancelled',wrapped='' WHERE prefix=? AND state='pending'",t.prefix).run();if(!r.meta.changes)return err('Transfer state changed',409);return json({ok:true,cleanupPending:true,message:'Cancelled; encrypted objects expire automatically.'})}
   if(action==='finish'){const r=await query(db,"UPDATE transfers SET state='ready' WHERE prefix=? AND state='pending' AND expires>? AND parts=(SELECT COUNT(*) FROM parts WHERE prefix=? AND state='ready')",t.prefix,now,t.prefix).run();if(t.state!=='ready'&&!r.meta.changes)return err('Missing file parts',409);return json({code:t.code,expiresAt:iso(t.expires)})}
   if(t.state!=='pending'||!binary||!validIndex(b.index,t)||!/^\d+$/.test(req.headers.get('x-fd-index')||''))return err('Invalid binary part');
   const expected=Math.min(PART,t.size-b.index*PART);
